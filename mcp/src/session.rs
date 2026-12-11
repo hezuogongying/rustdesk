@@ -4,9 +4,9 @@ use std::{
 };
 
 use base::message_proto::{
-    login_response, message, misc, permission_info::Permission, CaptureDisplays, Clipboard,
-    ClipboardFormat, DisplayInfo, KeyEvent, LoginRequest, Message, Misc, MouseEvent, PeerInfo,
-    PublicKey, ScreenshotRequest,
+    key_event, login_response, message, misc, permission_info::Permission, CaptureDisplays,
+    Clipboard, ClipboardFormat, ControlKey, DisplayInfo, KeyEvent, LoginRequest, Message, Misc,
+    MouseEvent, PeerInfo, PublicKey, ScreenshotRequest, SwitchDisplay,
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
@@ -290,52 +290,34 @@ async fn peer_handshake(
     signed_id_pk: &[u8],
     key: &str,
 ) -> ResultType<()> {
-    let rs_pk = crypto::get_rs_pk(key).ok_or_else(|| anyhow!("invalid rendezvous key"))?;
-    let sign_pk = if signed_id_pk.is_empty() {
-        None
-    } else {
-        match crypto::decode_id_pk(signed_id_pk, &rs_pk) {
-            Ok((id, pk)) if id == peer_id => sign::PublicKey::from_slice(&pk),
-            _ => None,
-        }
-    };
-    let Some(sign_pk) = sign_pk else {
-        // No verifiable peer identity: continue in the clear, like the official client.
+    if signed_id_pk.is_empty() {
+        // A keyless server announces no identity, so there is nothing to verify.
         conn.send(&Message::new()).await?;
         return Ok(());
-    };
+    }
+    let rs_pk = crypto::get_rs_pk(key).ok_or_else(|| anyhow!("invalid rendezvous key"))?;
+    let (id, pk) = crypto::decode_id_pk(signed_id_pk, &rs_pk)
+        .map_err(|err| anyhow!("invalid peer identity from rendezvous: {err}"))?;
+    if id != peer_id {
+        bail!("peer id mismatch: rendezvous announced {id}, expected {peer_id}");
+    }
+    let sign_pk =
+        sign::PublicKey::from_slice(&pk).ok_or_else(|| anyhow!("invalid peer signing key"))?;
     let bytes = match timeout(READ_TIMEOUT, conn.next()).await {
         Ok(Some(Ok(bytes))) => bytes,
         Ok(Some(Err(err))) => return Err(err.into()),
         Ok(None) => bail!("Reset by the peer"),
         Err(_) => bail!("peer handshake timeout"),
     };
-    let msg = match Message::parse_from_bytes(&bytes) {
-        Ok(msg) => msg,
-        Err(err) => {
-            log::error!("Handshake failed: invalid message format: {err}");
-            conn.send(&Message::new()).await?;
-            return Ok(());
-        }
-    };
+    let msg = Message::parse_from_bytes(&bytes)
+        .map_err(|err| anyhow!("invalid handshake message: {err}"))?;
     let Some(message::Union::SignedId(si)) = msg.union else {
-        log::error!("Handshake failed: invalid message type");
-        conn.send(&Message::new()).await?;
-        return Ok(());
+        bail!("unexpected handshake message");
     };
-    let (id, their_pk_b, _fingerprint, kx_version) =
-        match crypto::decode_id_pk_dtls(&si.id, &sign_pk) {
-            Ok(decoded) => decoded,
-            Err(err) => {
-                log::error!("Handshake failed: {err}");
-                conn.send(&Message::new()).await?;
-                return Ok(());
-            }
-        };
+    let (id, their_pk_b, _fingerprint, kx_version) = crypto::decode_id_pk_dtls(&si.id, &sign_pk)
+        .map_err(|err| anyhow!("invalid signed peer identity: {err}"))?;
     if id != peer_id {
-        log::error!("Handshake failed: peer id mismatch");
-        conn.send(&Message::new()).await?;
-        return Ok(());
+        bail!("peer id mismatch in signed identity: {id}");
     }
     let (asymmetric_value, symmetric_value, key) = crypto::create_symmetric_key_msg(&their_pk_b);
     let picked = kx_version_for(kx_version);
@@ -446,6 +428,7 @@ async fn run_actor(
     mut rx: mpsc::Receiver<Command>,
 ) {
     let mut pending: HashMap<String, oneshot::Sender<ResultType<Bytes>>> = HashMap::new();
+    let mut held_modifiers: Vec<ControlKey> = Vec::new();
     loop {
         pending.retain(|_, reply| !reply.is_closed());
         tokio::select! {
@@ -473,7 +456,7 @@ async fn run_actor(
             cmd = rx.recv() => {
                 match cmd {
                     Some(cmd) => {
-                        if !handle_command(cmd, &mut conn, &state, &mut pending).await {
+                        if !handle_command(cmd, &mut conn, &state, &mut pending, &mut held_modifiers).await {
                             break;
                         }
                     }
@@ -526,6 +509,10 @@ async fn handle_inbound(
                     false
                 }
             }
+            Some(misc::Union::SwitchDisplay(switch)) => {
+                apply_switch_display(state, &switch);
+                true
+            }
             _ => {
                 log::trace!("ignoring misc message from peer");
                 true
@@ -562,6 +549,26 @@ async fn handle_inbound(
     }
 }
 
+fn apply_switch_display(state: &Mutex<SessionState>, switch: &SwitchDisplay) {
+    let Ok(index) = usize::try_from(switch.display) else {
+        return;
+    };
+    let mut state = lock_state(state);
+    let Some(peer) = state.peer_info.as_mut() else {
+        return;
+    };
+    let Some(display) = peer.displays.get_mut(index) else {
+        return;
+    };
+    if switch.width > 0 && switch.height > 0 {
+        display.x = switch.x;
+        display.y = switch.y;
+        display.width = switch.width;
+        display.height = switch.height;
+    }
+    peer.current_display = switch.display;
+}
+
 fn apply_clipboard(clipboard: &Clipboard, state: &Mutex<SessionState>) {
     let content = if clipboard.compress {
         compress::decompress(&clipboard.content)
@@ -585,6 +592,7 @@ async fn handle_command(
     conn: &mut Stream,
     state: &Arc<Mutex<SessionState>>,
     pending: &mut HashMap<String, oneshot::Sender<ResultType<Bytes>>>,
+    held_modifiers: &mut Vec<ControlKey>,
 ) -> bool {
     match cmd {
         Command::Screenshot {
@@ -648,6 +656,7 @@ async fn handle_command(
                 mask,
                 x,
                 y,
+                modifiers: held_modifiers.iter().map(|key| (*key).into()).collect(),
                 ..Default::default()
             });
             send_message(reply, conn, state, &msg).await
@@ -660,6 +669,17 @@ async fn handle_command(
             if !permission_enabled(state, Permission::Keyboard) {
                 let _ = reply.send(Err(anyhow!("keyboard permission is disabled on the peer")));
                 return true;
+            }
+            if let Some(key_event::Union::ControlKey(value)) = &evt.union {
+                if let Ok(key) = value.enum_value() {
+                    if evt.down && !evt.press {
+                        if !held_modifiers.contains(&key) {
+                            held_modifiers.push(key);
+                        }
+                    } else if !evt.down && !evt.press {
+                        held_modifiers.retain(|held| *held != key);
+                    }
+                }
             }
             let mut msg = Message::new();
             msg.set_key_event(evt);

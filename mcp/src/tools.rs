@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use base::message_proto::permission_info::Permission;
-use base::message_proto::DisplayInfo;
+use base::message_proto::{permission_info::Permission, DisplayInfo};
 use hbb_common::{
     anyhow::bail,
     base64::{engine::general_purpose::STANDARD, Engine},
@@ -419,7 +418,7 @@ impl McpServer {
             Err(err) => return tool_error(err.to_string()),
         };
         if let Some(path) = args.save_path.as_deref() {
-            if let Err(err) = std::fs::write(path, &png) {
+            if let Err(err) = tokio::fs::write(path, &png).await {
                 return tool_error(format!("failed to write {path}: {err}"));
             }
         }

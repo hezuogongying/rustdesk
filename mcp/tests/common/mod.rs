@@ -362,6 +362,16 @@ pub enum StubScreenshot {
     Silent,
 }
 
+#[derive(Clone, Copy)]
+pub enum StubIdentity {
+    /// A correctly signed identity announced over rendezvous.
+    Signed,
+    /// A keyless server: no identity at all, so the session stays in the clear.
+    Plaintext,
+    /// An identity whose signature does not verify.
+    InvalidSignature,
+}
+
 /// Options for a stub peer that answers the login request and then plays a scripted peer.
 pub struct StubPeerConfig {
     pub salt: String,
@@ -371,6 +381,7 @@ pub struct StubPeerConfig {
     pub before_login_response: Vec<Message>,
     pub after_login: Vec<Message>,
     pub screenshot: StubScreenshot,
+    pub identity: StubIdentity,
 }
 
 impl Default for StubPeerConfig {
@@ -383,6 +394,7 @@ impl Default for StubPeerConfig {
             before_login_response: Vec::new(),
             after_login: Vec::new(),
             screenshot: StubScreenshot::Silent,
+            identity: StubIdentity::Signed,
         }
     }
 }
@@ -405,7 +417,15 @@ pub async fn spawn_session_stub(cfg: StubPeerConfig) -> SessionStub {
         kx_version: 0,
         ..Default::default()
     };
-    let signed_id_pk = sign::sign(&id_pk.write_to_bytes().unwrap(), &rs_sk);
+    let signed_id_pk = match cfg.identity {
+        StubIdentity::Signed => sign::sign(&id_pk.write_to_bytes().unwrap(), &rs_sk),
+        StubIdentity::Plaintext => Vec::new(),
+        StubIdentity::InvalidSignature => {
+            let mut signed = sign::sign(&id_pk.write_to_bytes().unwrap(), &rs_sk);
+            signed[0] ^= 0xff;
+            signed
+        }
+    };
     let listener = new_listener("127.0.0.1:0", false).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -438,41 +458,75 @@ async fn run_session_stub(
         after_login,
         before_login_response,
         screenshot,
+        identity,
     } = cfg;
-    let (our_pk_b, our_sk_b) = box_::gen_keypair();
-    let id_pk = IdPk {
-        id: peer_id().to_owned(),
-        pk: our_pk_b.0.to_vec().into(),
-        kx_version: 1,
-        ..Default::default()
-    };
-    let mut msg = Message::new();
-    msg.set_signed_id(SignedId {
-        id: sign::sign(&id_pk.write_to_bytes()?, sign_sk).into(),
-        ..Default::default()
-    });
-    conn.send(&msg).await?;
+    match identity {
+        StubIdentity::InvalidSignature => {
+            let (our_pk_b, _our_sk_b) = box_::gen_keypair();
+            let id_pk = IdPk {
+                id: peer_id().to_owned(),
+                pk: our_pk_b.0.to_vec().into(),
+                kx_version: 1,
+                ..Default::default()
+            };
+            let mut signed = sign::sign(&id_pk.write_to_bytes()?, sign_sk);
+            signed[0] ^= 0xff;
+            let mut msg = Message::new();
+            msg.set_signed_id(SignedId {
+                id: signed.into(),
+                ..Default::default()
+            });
+            conn.send(&msg).await?;
+            return Ok(());
+        }
+        StubIdentity::Plaintext => {
+            let bytes = conn
+                .next_timeout(3000)
+                .await
+                .ok_or_else(|| anyhow!("no plaintext handshake from the controller"))??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            record(&received, &msg);
+            if msg.union.is_some() {
+                bail!("expected an empty message for a keyless peer");
+            }
+        }
+        StubIdentity::Signed => {
+            let (our_pk_b, our_sk_b) = box_::gen_keypair();
+            let id_pk = IdPk {
+                id: peer_id().to_owned(),
+                pk: our_pk_b.0.to_vec().into(),
+                kx_version: 1,
+                ..Default::default()
+            };
+            let mut msg = Message::new();
+            msg.set_signed_id(SignedId {
+                id: sign::sign(&id_pk.write_to_bytes()?, sign_sk).into(),
+                ..Default::default()
+            });
+            conn.send(&msg).await?;
 
-    let bytes = conn
-        .next_timeout(3000)
-        .await
-        .ok_or_else(|| anyhow!("no public key from the controller"))??;
-    let msg = Message::parse_from_bytes(&bytes)?;
-    let Some(message::Union::PublicKey(pk)) = msg.union else {
-        bail!("expected PublicKey");
-    };
-    let key = Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b)?;
-    let picked = pk.kx_version;
-    conn.set_negotiated_key(
-        key,
-        false,
-        &KxTranscript {
-            initiator_pk: &pk.asymmetric_value,
-            responder_pk: &our_pk_b.0,
-            advertised: 1,
-            picked,
-        },
-    )?;
+            let bytes = conn
+                .next_timeout(3000)
+                .await
+                .ok_or_else(|| anyhow!("no public key from the controller"))??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            let Some(message::Union::PublicKey(pk)) = msg.union else {
+                bail!("expected PublicKey");
+            };
+            let key = Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b)?;
+            let picked = pk.kx_version;
+            conn.set_negotiated_key(
+                key,
+                false,
+                &KxTranscript {
+                    initiator_pk: &pk.asymmetric_value,
+                    responder_pk: &our_pk_b.0,
+                    advertised: 1,
+                    picked,
+                },
+            )?;
+        }
+    }
 
     let mut hash = Message::new();
     hash.set_hash(Hash {

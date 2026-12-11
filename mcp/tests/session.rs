@@ -5,7 +5,7 @@ use std::time::Duration;
 use base::message_proto::{
     message, misc, permission_info::Permission, CaptureDisplays, Clipboard, ClipboardFormat,
     ControlKey, DisplayInfo, KeyEvent, KeyboardMode, Message, Misc, PeerInfo, PermissionInfo,
-    TestDelay,
+    SwitchDisplay, TestDelay,
 };
 use hbb_common::{
     base64::{engine::general_purpose::STANDARD, Engine},
@@ -605,4 +605,114 @@ async fn keyboard_permission_off_rejects_input() {
         .await
         .expect_err("input must be rejected while keyboard permission is off");
     assert!(err.to_string().contains("keyboard"), "{err}");
+}
+
+#[tokio::test]
+async fn keyless_peer_logs_in_in_the_clear() {
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        identity: common::StubIdentity::Plaintext,
+        ..Default::default()
+    })
+    .await;
+    assert!(stub.signed_id_pk.is_empty());
+
+    let session = attach(&stub, "pw")
+        .await
+        .expect("a keyless peer must still log in");
+    assert!(session.state().connected);
+}
+
+#[tokio::test]
+async fn invalid_signed_identity_is_rejected() {
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        identity: common::StubIdentity::InvalidSignature,
+        ..Default::default()
+    })
+    .await;
+
+    let err = match attach(&stub, "pw").await {
+        Ok(_) => panic!("an unverifiable identity must not open a session"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("invalid peer identity"), "{err}");
+}
+
+#[tokio::test]
+async fn mouse_events_carry_held_modifiers() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    for event in
+        rustdesk_mcp::input::key_events_for_name("ctrl", rustdesk_mcp::input::KeyAction::Down)
+            .unwrap()
+    {
+        session.send_key(event).await.unwrap();
+    }
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event))
+                if event.modifiers == vec![ControlKey::Control.into()]
+        )
+    })
+    .await
+    .expect("the held control key must be reported with the mouse event");
+
+    for event in
+        rustdesk_mcp::input::key_events_for_name("ctrl", rustdesk_mcp::input::KeyAction::Up)
+            .unwrap()
+    {
+        session.send_key(event).await.unwrap();
+    }
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event)) if event.modifiers.is_empty()
+        )
+    })
+    .await
+    .expect("the released control key must not be reported");
+}
+
+#[tokio::test]
+async fn switch_display_updates_geometry_and_current_display() {
+    let mut switch = Misc::new();
+    switch.set_switch_display(SwitchDisplay {
+        display: 0,
+        x: 10,
+        y: 20,
+        width: 1280,
+        height: 720,
+        ..Default::default()
+    });
+    let mut message = Message::new();
+    message.set_misc(switch);
+
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        after_login: vec![message],
+        ..Default::default()
+    })
+    .await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    let state = wait_until(&session, |state| {
+        state
+            .peer_info
+            .as_ref()
+            .is_some_and(|peer| peer.displays[0].width == 1280)
+    })
+    .await;
+    let peer = state.peer_info.unwrap();
+    assert_eq!(
+        (
+            peer.displays[0].x,
+            peer.displays[0].y,
+            peer.displays[0].width,
+            peer.displays[0].height,
+        ),
+        (10, 20, 1280, 720)
+    );
+    assert_eq!(peer.current_display, 0);
 }
