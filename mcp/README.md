@@ -40,6 +40,7 @@ all logs go to stderr.
 | `key_down` | Hold a key down |
 | `key_up` | Release a key |
 | `type_text` | Type a text string through `KeyEvent.seq` |
+| `paste_text` | Put text on the remote clipboard and paste it with Ctrl+V / Command+V |
 | `clipboard_set` | Put text on the remote clipboard |
 | `clipboard_get` | Read the latest text the peer pushed to the clipboard |
 
@@ -47,6 +48,30 @@ Coordinates are normalized `0.0-1.0` relative to the target display by default.
 Pass `normalized: false` to use pixels relative to that display's top-left.
 `display` is the index reported by `desktop_state`; the default is the peer's
 current display.
+
+The mouse tools (`mouse_move`, `mouse_click`, `mouse_double_click`,
+`mouse_drag`, `mouse_scroll`) take an optional `modifiers` array of `ctrl`,
+`alt`, `shift` and `meta`/`win`/`cmd` for a single call, for example
+Ctrl+click, Shift+drag or Ctrl+wheel. Modifiers held with `key_down` are added
+to them; the per-call list does not stay held afterwards.
+
+`key_press` already covers the actions other MCP servers expose separately:
+`key_press("ctrl_alt_del")` and `key_press("lock_screen")`.
+
+## Borrowed from PR #16470
+
+Two lightweight ideas from the built-in MCP server PR were adopted:
+
+- `paste_text` for long, code-like or non-ASCII text, using the peer's native
+  paste shortcut.
+- Per-call mouse `modifiers`, so a click, drag or wheel event does not depend on
+  a previous `key_down`.
+
+The rest was left out on purpose because it needs state or architecture this
+single-session stdio server does not have: multiple sessions, an HTTP listener
+with a bearer token, human approval and takeover, screenshot scaling,
+`os_password`, and audit trails. The useful `remote_action` cases (`ctrl_alt_del`
+and `lock_screen`) already work through `key_press`.
 
 ## opencode configuration
 
@@ -82,9 +107,12 @@ above is this machine's.
 - The peer's current display is not switched. `display` only selects the display
   used for coordinate translation and capture; no `Misc::SwitchDisplay` is sent.
 - Linux peers treat a non-modifier `key_down` as a single click.
-- For CJK or other multi-byte text prefer `clipboard_set` followed by
-  `key_press("ctrl+v")`; `type_text` uses `KeyEvent.seq`, which some peers may
-  drop characters from.
+- For CJK or other multi-byte text prefer `paste_text`; `type_text` uses
+  `KeyEvent.seq`, which some peers may drop characters from.
+- `paste_text` replaces the remote clipboard and does not get an acknowledgement
+  from the peer. Verify the pasted text with a screenshot before submitting it.
+  Line breaks are pasted unchanged, so a terminal may run them immediately.
+  In terminals where Ctrl+V does not paste, use `type_text`.
 - Screenshots require a peer of at least 1.4.0.
 - Capturing a display other than the peer's current one adds a `CaptureDisplays`
   subscription that P1 never removes; the session keeps receiving that display's

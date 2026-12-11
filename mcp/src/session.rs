@@ -22,7 +22,7 @@ use hbb_common::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{crypto, rendezvous};
+use crate::{crypto, input, rendezvous};
 
 pub struct SessionConfig {
     pub peer_id: String,
@@ -53,6 +53,7 @@ enum Command {
         mask: i32,
         x: i32,
         y: i32,
+        modifiers: Vec<ControlKey>,
         reply: oneshot::Sender<ResultType<()>>,
     },
     Key {
@@ -156,8 +157,40 @@ impl Session {
     }
 
     pub async fn send_mouse(&self, mask: i32, x: i32, y: i32) -> ResultType<()> {
-        self.request(|reply| Command::Mouse { mask, x, y, reply })
-            .await
+        self.send_mouse_with_modifiers(mask, x, y, Vec::new()).await
+    }
+
+    pub async fn send_mouse_with_modifiers(
+        &self,
+        mask: i32,
+        x: i32,
+        y: i32,
+        modifiers: Vec<ControlKey>,
+    ) -> ResultType<()> {
+        self.request(|reply| Command::Mouse {
+            mask,
+            x,
+            y,
+            modifiers,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn paste_text(&self, text: &str) -> ResultType<()> {
+        let platform = self
+            .state()
+            .peer_info
+            .as_ref()
+            .map(|info| info.platform.clone())
+            .unwrap_or_else(|| "Windows".to_owned());
+        let combo = input::paste_combo(&platform);
+        let events = input::key_events_for_combo(combo, &platform)?;
+        self.set_clipboard(text).await?;
+        for event in events {
+            self.send_key(event).await?;
+        }
+        Ok(())
     }
 
     pub async fn send_key(&self, evt: KeyEvent) -> ResultType<()> {
@@ -642,7 +675,13 @@ async fn handle_command(
             lock_state(state).connected = false;
             false
         }
-        Command::Mouse { mask, x, y, reply } => {
+        Command::Mouse {
+            mask,
+            x,
+            y,
+            modifiers,
+            reply,
+        } => {
             if !is_connected(state) {
                 let _ = reply.send(Err(anyhow!("not connected")));
                 return true;
@@ -651,12 +690,18 @@ async fn handle_command(
                 let _ = reply.send(Err(anyhow!("keyboard permission is disabled on the peer")));
                 return true;
             }
+            let mut active_modifiers = held_modifiers.clone();
+            for key in modifiers {
+                if !active_modifiers.contains(&key) {
+                    active_modifiers.push(key);
+                }
+            }
             let mut msg = Message::new();
             msg.set_mouse_event(MouseEvent {
                 mask,
                 x,
                 y,
-                modifiers: held_modifiers.iter().map(|key| (*key).into()).collect(),
+                modifiers: active_modifiers.into_iter().map(|key| key.into()).collect(),
                 ..Default::default()
             });
             send_message(reply, conn, state, &msg).await

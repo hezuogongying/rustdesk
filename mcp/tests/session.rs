@@ -487,6 +487,128 @@ async fn clipboard_get_without_content_is_an_error() {
 }
 
 #[tokio::test]
+async fn paste_text_sends_clipboard_then_ctrl_v() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session.paste_text("hi 你好").await.unwrap();
+
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::KeyEvent(event))
+                if event.control_key() == ControlKey::Control && !event.down && !event.press
+        )
+    })
+    .await
+    .expect("the stub should have read the final control key release");
+
+    let messages = stub.received.lock().unwrap().clone();
+    let clipboard = messages
+        .iter()
+        .find_map(|msg| match &msg.union {
+            Some(message::Union::Clipboard(clipboard)) => Some(clipboard),
+            _ => None,
+        })
+        .expect("the text must be put on the clipboard");
+    assert_eq!(clipboard.content.as_ref(), "hi 你好".as_bytes());
+
+    let events: Vec<_> = messages
+        .iter()
+        .filter_map(|msg| match &msg.union {
+            Some(message::Union::KeyEvent(event)) => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(events[0].down && !events[0].press);
+    assert_eq!(events[0].control_key(), ControlKey::Control);
+    assert!(events[1].press && !events[1].down);
+    assert_eq!(events[1].chr(), 'v' as u32);
+    assert_eq!(events[1].modifiers, vec![ControlKey::Control.into()]);
+}
+
+#[tokio::test]
+async fn paste_text_uses_command_on_macos() {
+    let peer_info = PeerInfo {
+        platform: "Mac OS".to_owned(),
+        displays: vec![DisplayInfo {
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        }],
+        current_display: 0,
+        version: "1.5.4".to_owned(),
+        ..Default::default()
+    };
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        peer_info: Some(peer_info),
+        ..Default::default()
+    })
+    .await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session.paste_text("hi").await.unwrap();
+
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::KeyEvent(event))
+                if event.control_key() == ControlKey::Meta && !event.down && !event.press
+        )
+    })
+    .await
+    .expect("the stub should have read the final command key release");
+
+    let target = stub
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|msg| match &msg.union {
+            Some(message::Union::KeyEvent(event)) if event.press && !event.down => {
+                Some(event.clone())
+            }
+            _ => None,
+        })
+        .expect("the paste shortcut must press a key");
+    assert_eq!(target.chr(), 'v' as u32);
+    assert_eq!(target.modifiers, vec![ControlKey::Meta.into()]);
+}
+
+#[tokio::test]
+async fn mouse_events_carry_explicit_modifiers() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session
+        .send_mouse_with_modifiers(0, 10, 20, vec![ControlKey::Control, ControlKey::Shift])
+        .await
+        .unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event))
+                if event.modifiers
+                    == vec![ControlKey::Control.into(), ControlKey::Shift.into()]
+        )
+    })
+    .await
+    .expect("explicit modifiers must be reported with the mouse event");
+
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event)) if event.modifiers.is_empty()
+        )
+    })
+    .await
+    .expect("explicit modifiers must not stick to later events");
+}
+
+#[tokio::test]
 async fn type_text_sends_seq_event() {
     let stub = common::spawn_session_stub(Default::default()).await;
     let session = attach(&stub, "pw").await.unwrap();

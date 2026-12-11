@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use base::message_proto::{permission_info::Permission, DisplayInfo};
+use base::message_proto::{permission_info::Permission, ControlKey, DisplayInfo};
 use hbb_common::{
     anyhow::bail,
     base64::{engine::general_purpose::STANDARD, Engine},
@@ -19,7 +19,7 @@ use crate::{
     session::{Session, SessionConfig, SessionState},
 };
 
-const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting.";
+const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text.";
 
 pub struct McpServer {
     tool_router: ToolRouter<Self>,
@@ -73,6 +73,11 @@ pub struct MousePointArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this move: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -95,6 +100,11 @@ pub struct MouseClickArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this click: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -125,6 +135,11 @@ pub struct MouseDragArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether coordinates are normalized; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this drag: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -149,6 +164,11 @@ pub struct MouseScrollArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this scroll: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -171,8 +191,14 @@ pub struct KeyNameArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TypeTextArgs {
+    #[schemars(description = "text to type; prefer paste_text for long or non-ASCII text")]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PasteTextArgs {
     #[schemars(
-        description = "text to type; for CJK text prefer clipboard_set + key_press(\"ctrl+v\")"
+        description = "text to put on the remote clipboard and paste; it replaces the remote clipboard"
     )]
     pub text: String,
 }
@@ -275,6 +301,10 @@ fn resolve_point(
         bail!("pixel coordinates must be whole numbers: {x},{y}");
     }
     input::pixel_to_absolute(x as i32, y as i32, display)
+}
+
+fn modifiers_or_error(names: &[String]) -> Result<Vec<ControlKey>, CallToolResult> {
+    input::modifier_keys(names).map_err(|err| tool_error(err.to_string()))
 }
 
 fn mouse_result(sent: &[&str], x: i32, y: i32, display: i32) -> CallToolResult {
@@ -461,8 +491,17 @@ impl McpServer {
             Ok(point) => point,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_MOVE, 0), x, y)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
+                x,
+                y,
+                modifiers,
+            )
             .await
         {
             return tool_error(err.to_string());
@@ -491,12 +530,19 @@ impl McpServer {
             Ok(button) => button,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for mask in [
             input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
             input::mouse_mask(input::MOUSE_TYPE_DOWN, button),
             input::mouse_mask(input::MOUSE_TYPE_UP, button),
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -529,6 +575,10 @@ impl McpServer {
         };
         let down = input::mouse_mask(input::MOUSE_TYPE_DOWN, button);
         let up = input::mouse_mask(input::MOUSE_TYPE_UP, button);
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for mask in [
             input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
             down,
@@ -536,7 +586,10 @@ impl McpServer {
             down,
             up,
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -571,13 +624,20 @@ impl McpServer {
         let down = input::mouse_mask(input::MOUSE_TYPE_DOWN, button);
         let up = input::mouse_mask(input::MOUSE_TYPE_UP, button);
         let move_mask = input::mouse_mask(input::MOUSE_TYPE_MOVE, 0);
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for (mask, x, y) in [
             (move_mask, from_x, from_y),
             (down, from_x, from_y),
             (move_mask, to_x, to_y),
             (up, to_x, to_y),
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -612,14 +672,28 @@ impl McpServer {
             Ok(delta) => delta,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_MOVE, 0), x, y)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
+                x,
+                y,
+                modifiers.clone(),
+            )
             .await
         {
             return tool_error(err.to_string());
         }
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_WHEEL, 0), dx, dy)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_WHEEL, 0),
+                dx,
+                dy,
+                modifiers,
+            )
             .await
         {
             return tool_error(err.to_string());
@@ -716,6 +790,25 @@ impl McpServer {
     }
 
     #[tool(
+        name = "paste_text",
+        description = "Put text on the remote clipboard and paste it with Ctrl+V (Command+V on macOS). Prefer this over type_text for long text, code and CJK. It replaces the remote clipboard and delivery is not acknowledged; verify the result with desktop_screenshot before submitting."
+    )]
+    async fn paste_text(&self, Parameters(args): Parameters<PasteTextArgs>) -> CallToolResult {
+        let session = match self.session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let chars = args.text.chars().count();
+        let bytes = args.text.len();
+        if let Err(err) = session.paste_text(&args.text).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "pasted": true, "chars": chars, "bytes": bytes }).to_string(),
+        )])
+    }
+
+    #[tool(
         name = "clipboard_set",
         description = "Send text to the clipboard of the remote desktop."
     )]
@@ -792,6 +885,7 @@ mod tests {
                 "mouse_drag",
                 "mouse_move",
                 "mouse_scroll",
+                "paste_text",
                 "type_text",
             ]
         );
@@ -822,6 +916,16 @@ mod tests {
     #[tokio::test]
     async fn clipboard_get_without_session_reports_not_connected() {
         let result = McpServer::new().clipboard_get().await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn paste_text_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .paste_text(Parameters(PasteTextArgs {
+                text: "hello".to_owned(),
+            }))
+            .await;
         assert!(text_of(&result).contains("not connected: call desktop_connect first"));
     }
 

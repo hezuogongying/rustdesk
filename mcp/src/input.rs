@@ -73,6 +73,28 @@ pub fn scroll_delta(dir: ScrollDirection, amount: i32) -> ResultType<(i32, i32)>
     })
 }
 
+pub fn paste_combo(peer_platform: &str) -> &'static str {
+    if peer_platform.to_ascii_lowercase().contains("mac") {
+        "meta+v"
+    } else {
+        "ctrl+v"
+    }
+}
+
+pub fn modifier_keys(names: &[String]) -> ResultType<Vec<ControlKey>> {
+    let mut keys = Vec::new();
+    for name in names {
+        let key = named_key(name).ok_or_else(|| anyhow!("unknown modifier: {name}"))?;
+        if !is_modifier(key) {
+            bail!("not a modifier key: {name}");
+        }
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
 pub fn named_key(name: &str) -> Option<ControlKey> {
     let key = match name.to_ascii_lowercase().as_str() {
         "ctrl" | "control" => ControlKey::Control,
@@ -375,5 +397,28 @@ mod tests {
     fn unknown_key_name_is_an_error() {
         assert!(key_events_for_combo("ctrl+nope", "Windows").is_err());
         assert!(key_events_for_name("nope", KeyAction::Down).is_err());
+    }
+
+    #[test]
+    fn paste_shortcut_is_platform_specific() {
+        assert_eq!(paste_combo("Windows"), "ctrl+v");
+        assert_eq!(paste_combo("Linux"), "ctrl+v");
+        assert_eq!(paste_combo("Mac OS"), "meta+v");
+        assert_eq!(paste_combo("macOS"), "meta+v");
+    }
+
+    #[test]
+    fn modifiers_are_parsed_and_deduplicated() {
+        let names = ["ctrl", "shift", "control", "win"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            modifier_keys(&names).unwrap(),
+            vec![ControlKey::Control, ControlKey::Shift, ControlKey::Meta]
+        );
+        assert!(modifier_keys(&["a".to_owned()]).is_err());
+        assert!(modifier_keys(&["enter".to_owned()]).is_err());
+        assert!(modifier_keys(&["nope".to_owned()]).is_err());
+        assert!(modifier_keys(&[]).unwrap().is_empty());
     }
 }
