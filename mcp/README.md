@@ -31,6 +31,12 @@ all logs go to stderr.
 | `desktop_state` | Report connection state, displays, permissions and the last clipboard flag |
 | `desktop_disconnect` | Close the current session |
 | `desktop_screenshot` | Capture a display as PNG (returned as image content, optionally written to a file) |
+| `file_list` | List a remote directory, optionally filtering by `keyword` or limiting with `limit` |
+| `file_mkdir` | Create a remote directory, including missing parents |
+| `file_rename` | Rename a remote file or directory |
+| `file_remove` | Remove a remote file or directory (`recursive` for directories) |
+| `file_upload` | Upload a local file or directory to an exact remote path |
+| `file_download` | Download a remote file or directory to an exact local path |
 | `mouse_move` | Move the pointer to a point |
 | `mouse_click` | Move, press and release a button |
 | `mouse_double_click` | Move and double-click |
@@ -57,6 +63,25 @@ to them; the per-call list does not stay held afterwards.
 
 `key_press` already covers the actions other MCP servers expose separately:
 `key_press("ctrl_alt_del")` and `key_press("lock_screen")`.
+
+## File operations
+
+The file tools reuse the credentials from `desktop_connect` and open a separate
+RustDesk file-transfer connection on first use, just like the official file
+manager. The peer must allow file transfer. `desktop_disconnect` closes both
+connections. Only one file operation runs at a time.
+
+`file_upload(local_path, remote_path)` and `file_download(remote_path,
+local_path)` use exact destination paths: a file source maps to a file path, a
+directory source maps to a directory path. Transfers are synchronous.
+`overwrite` defaults to true; with `overwrite: false`, an existing target fails
+before data is written. `file_list` returns entries with `name`, `type`
+(`file`, `dir`, `dir_link`, `drive`, `file_link`), `is_dir`, `size`,
+`modified_time` and `hidden`.
+
+Recursive `file_remove` lists all files under the directory, removes the files
+one by one, then removes the remaining directories, because RustDesk's own
+recursive directory removal only removes empty directories.
 
 ## Borrowed from PR #16470
 
@@ -120,6 +145,14 @@ above is this machine's.
 - A connected session continuously receives the peer's video stream (it is
   parsed and dropped); this is inherent to how RustDesk serves screenshots.
 - The controlled peer must have `enable-keyboard` / `enable-clipboard` turned on.
+- File tools need `desktop_connect` first and require the peer to allow file
+  transfer. Transfers are synchronous with no progress, cancellation or resume;
+  a large file blocks the tool call until it completes.
+- Directory transfers recreate files but not empty subdirectories. Leftover
+  `.download` / `.digest` files from an interrupted earlier transfer are not
+  resumed or removed automatically.
+- One-way file transfer peers reject uploads, downloads, deletes, renames and
+  directory creation with `one-way-file-transfer-tip`.
 - There is no CI job for `mcp/` yet; run `cd mcp && cargo test` manually.
 
 ## Roadmap

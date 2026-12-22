@@ -7,8 +7,8 @@ use std::{
 };
 
 use base::message_proto::{
-    login_response, message, DisplayInfo, Hash, LoginResponse, Message, PeerInfo,
-    ScreenshotResponse, SignedId,
+    file_response, login_request, login_response, message, DisplayInfo, FileDirectory,
+    FileResponse, Hash, LoginResponse, Message, PeerInfo, ScreenshotResponse, SignedId,
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
@@ -444,6 +444,116 @@ pub async fn spawn_session_stub(cfg: StubPeerConfig) -> SessionStub {
     }
 }
 
+pub async fn spawn_file_stub<F, Fut>(handler: F) -> SessionStub
+where
+    F: FnOnce(Stream, Arc<Mutex<Vec<Message>>>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = hbb_common::ResultType<()>> + Send + 'static,
+{
+    let (_, rs_sk) = rs_keypair();
+    let (sign_pk, sign_sk) = sign::gen_keypair();
+    let id_pk = IdPk {
+        id: peer_id().to_owned(),
+        pk: sign_pk.0.to_vec().into(),
+        kx_version: 1,
+        ..Default::default()
+    };
+    let signed_id_pk = sign::sign(&id_pk.write_to_bytes().unwrap(), &rs_sk);
+    let listener = new_listener("127.0.0.1:0", false).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let received_task = received.clone();
+    tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut conn = Stream::from(stream, peer);
+        let result = async {
+            let (our_pk_b, our_sk_b) = box_::gen_keypair();
+            let mut signed = Message::new();
+            signed.set_signed_id(SignedId {
+                id: sign::sign(
+                    &IdPk {
+                        id: peer_id().to_owned(),
+                        pk: our_pk_b.0.to_vec().into(),
+                        kx_version: 1,
+                        ..Default::default()
+                    }
+                    .write_to_bytes()?,
+                    &sign_sk,
+                )
+                .into(),
+                ..Default::default()
+            });
+            conn.send(&signed).await?;
+            let bytes = conn
+                .next_timeout(3000)
+                .await
+                .ok_or_else(|| anyhow!("no PublicKey from controller"))??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            let Some(message::Union::PublicKey(pk)) = msg.union else {
+                bail!("expected PublicKey");
+            };
+            let key = Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b)?;
+            conn.set_negotiated_key(
+                key,
+                false,
+                &KxTranscript {
+                    initiator_pk: &pk.asymmetric_value,
+                    responder_pk: &our_pk_b.0,
+                    advertised: 1,
+                    picked: pk.kx_version,
+                },
+            )?;
+            let mut hash = Message::new();
+            hash.set_hash(Hash {
+                salt: "salt".to_owned(),
+                challenge: "challenge".to_owned(),
+                ..Default::default()
+            });
+            conn.send(&hash).await?;
+            let bytes = conn
+                .next_timeout(3000)
+                .await
+                .ok_or_else(|| anyhow!("no LoginRequest from controller"))??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            record(&received_task, &msg);
+            let Some(message::Union::LoginRequest(login)) = &msg.union else {
+                bail!("expected LoginRequest");
+            };
+            if !matches!(login.union, Some(login_request::Union::FileTransfer(_))) {
+                bail!("expected FileTransfer login request");
+            }
+            let mut info = session_peer_info();
+            info.platform = "Linux".to_owned();
+            let mut resp = Message::new();
+            resp.set_login_response(LoginResponse {
+                union: Some(login_response::Union::PeerInfo(info)),
+                ..Default::default()
+            });
+            conn.send(&resp).await?;
+            let mut dir = Message::new();
+            dir.set_file_response(FileResponse {
+                union: Some(file_response::Union::Dir(FileDirectory {
+                    id: 0,
+                    path: "C:\\Users\\u".to_owned(),
+                    entries: Vec::new(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            conn.send(&dir).await?;
+            handler(conn, received_task).await
+        }
+        .await;
+        if let Err(err) = result {
+            panic!("file stub failed: {err}");
+        }
+    });
+    SessionStub {
+        addr,
+        signed_id_pk,
+        received,
+    }
+}
+
 async fn run_session_stub(
     conn: &mut Stream,
     sign_sk: &sign::SecretKey,
@@ -615,7 +725,7 @@ fn session_peer_info() -> PeerInfo {
     }
 }
 
-fn record(received: &Arc<Mutex<Vec<Message>>>, msg: &Message) {
+pub fn record(received: &Arc<Mutex<Vec<Message>>>, msg: &Message) {
     if let Ok(mut list) = received.lock() {
         list.push(msg.clone());
     }

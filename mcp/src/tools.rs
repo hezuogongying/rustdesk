@@ -15,15 +15,18 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::{
+    files::{self, FileSession},
     input,
     session::{Session, SessionConfig, SessionState},
 };
 
-const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text.";
+const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text. File tools reuse the desktop_connect credentials to open a separate RustDesk file-transfer connection on demand; the peer must allow file transfer.";
 
 pub struct McpServer {
     tool_router: ToolRouter<Self>,
     session: Mutex<Option<Arc<Session>>>,
+    last_config: Mutex<Option<SessionConfig>>,
+    file_session: Mutex<Option<Arc<FileSession>>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -231,6 +234,81 @@ pub struct ClipboardSetArgs {
     pub text: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileListArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "remote directory path; empty or omitted lists the peer's home directory"
+    )]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "include hidden files and directories; defaults to false")]
+    pub include_hidden: bool,
+    #[serde(default)]
+    #[schemars(description = "optional case-insensitive substring filter on entry names")]
+    pub keyword: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "maximum number of entries to return; omit for all")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilePathArgs {
+    #[schemars(description = "absolute path on the remote peer")]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileRenameArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub path: String,
+    #[schemars(description = "new name (no path separators)")]
+    pub new_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileRemoveArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(description = "delete a directory and its contents recursively; defaults to false")]
+    pub recursive: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileUploadArgs {
+    #[schemars(description = "local path of the file or directory to upload")]
+    pub local_path: String,
+    #[schemars(
+        description = "remote destination path: the file path for a local file, or the directory path for a local directory"
+    )]
+    pub remote_path: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing remote file; defaults to true. If false, an existing target fails the upload"
+    )]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileDownloadArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub remote_path: String,
+    #[schemars(
+        description = "local destination path: the file path for a remote file, or the directory path for a remote directory"
+    )]
+    pub local_path: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing local target; defaults to true. If false, an existing target fails the download"
+    )]
+    pub overwrite: bool,
+}
+
+fn default_overwrite() -> bool {
+    true
+}
+
 fn permission(state: &SessionState, permission: Permission) -> bool {
     state
         .permissions
@@ -319,6 +397,8 @@ impl McpServer {
         Self {
             tool_router: Self::tool_router(),
             session: Mutex::new(None),
+            last_config: Mutex::new(None),
+            file_session: Mutex::new(None),
         }
     }
 
@@ -336,6 +416,28 @@ impl McpServer {
             Some(reason) => format!("not connected: {reason}"),
             None => "not connected: call desktop_connect first".to_owned(),
         }))
+    }
+
+    async fn file_session(&self) -> Result<Arc<FileSession>, CallToolResult> {
+        if let Some(existing) = self.file_session.lock().await.as_ref().cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+        }
+        let cfg = match self.last_config.lock().await.clone() {
+            Some(cfg) => cfg,
+            None => return Err(tool_error("not connected: call desktop_connect first")),
+        };
+        let session = match FileSession::connect(cfg).await {
+            Ok(session) => Arc::new(session),
+            Err(err) => {
+                return Err(tool_error(format!(
+                    "file transfer connection failed: {err}"
+                )))
+            }
+        };
+        *self.file_session.lock().await = Some(session.clone());
+        Ok(session)
     }
 
     pub fn tool_names() -> Vec<String> {
@@ -383,11 +485,13 @@ impl McpServer {
             rendezvous_key,
             force_relay: args.relay,
         };
-        let session = match Session::connect(cfg).await {
+        let session = match Session::connect(cfg.clone()).await {
             Ok(session) => session,
             Err(err) => return tool_error(err.to_string()),
         };
         let value = state_json(&session.state());
+        *self.last_config.lock().await = Some(cfg);
+        *self.file_session.lock().await = None;
         *self.session.lock().await = Some(Arc::new(session));
         CallToolResult::success(vec![ContentBlock::text(value.to_string())])
     }
@@ -397,6 +501,8 @@ impl McpServer {
         description = "Close the current remote desktop session."
     )]
     async fn desktop_disconnect(&self) -> CallToolResult {
+        *self.last_config.lock().await = None;
+        drop(self.file_session.lock().await.take());
         let session = self.session.lock().await.take();
         let Some(session) = session else {
             return tool_error("not connected");
@@ -847,6 +953,160 @@ impl McpServer {
             ),
         }
     }
+
+    #[tool(
+        name = "file_list",
+        description = "List a directory on the remote peer. Uses a separate file-transfer connection opened automatically with the current desktop_connect credentials."
+    )]
+    async fn file_list(&self, Parameters(args): Parameters<FileListArgs>) -> CallToolResult {
+        if matches!(args.limit, Some(0)) {
+            return tool_error("limit must be >= 1");
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let path = args.path.unwrap_or_default();
+        let dir = match session.list_dir(&path, args.include_hidden).await {
+            Ok(dir) => dir,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        let (entries, total, truncated) =
+            files::filter_entries(&dir.entries, args.keyword.as_deref(), args.limit);
+        let entries: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "type": files::entry_kind(entry),
+                    "is_dir": files::is_dir_entry(entry),
+                    "size": entry.size,
+                    "modified_time": entry.modified_time,
+                    "hidden": entry.is_hidden,
+                })
+            })
+            .collect();
+        let meta = json!({
+            "path": dir.path,
+            "count": entries.len(),
+            "total": total,
+            "truncated": truncated,
+            "entries": entries,
+        });
+        CallToolResult::success(vec![ContentBlock::text(meta.to_string())])
+    }
+
+    #[tool(
+        name = "file_mkdir",
+        description = "Create a directory on the remote peer (including missing parent directories)."
+    )]
+    async fn file_mkdir(&self, Parameters(args): Parameters<FilePathArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.mkdir(&args.path).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "created": args.path }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_rename",
+        description = "Rename a file or directory on the remote peer."
+    )]
+    async fn file_rename(&self, Parameters(args): Parameters<FileRenameArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.rename(&args.path, &args.new_name).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "renamed": args.path, "new_name": args.new_name }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_remove",
+        description = "Delete a file or directory on the remote peer; directories need recursive=true to remove their contents."
+    )]
+    async fn file_remove(&self, Parameters(args): Parameters<FileRemoveArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.remove(&args.path, args.recursive).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "removed": args.path, "recursive": args.recursive }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_upload",
+        description = "Upload a local file or directory to the remote peer over a RustDesk file-transfer connection. remote_path is the exact destination path (file path or directory path)."
+    )]
+    async fn file_upload(&self, Parameters(args): Parameters<FileUploadArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let report = match session
+            .upload(&args.local_path, &args.remote_path, args.overwrite)
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({
+                "uploaded": true,
+                "local_path": args.local_path,
+                "remote_path": args.remote_path,
+                "overwrite": args.overwrite,
+                "files": report.files,
+                "bytes": report.bytes,
+            })
+            .to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_download",
+        description = "Download a remote file or directory to the local machine over a RustDesk file-transfer connection. local_path is the exact destination path (file path or directory path)."
+    )]
+    async fn file_download(
+        &self,
+        Parameters(args): Parameters<FileDownloadArgs>,
+    ) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let report = match session
+            .download(&args.remote_path, &args.local_path, args.overwrite)
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({
+                "downloaded": true,
+                "remote_path": args.remote_path,
+                "local_path": args.local_path,
+                "overwrite": args.overwrite,
+                "files": report.files,
+                "bytes": report.bytes,
+            })
+            .to_string(),
+        )])
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -877,6 +1137,12 @@ mod tests {
                 "desktop_disconnect",
                 "desktop_screenshot",
                 "desktop_state",
+                "file_download",
+                "file_list",
+                "file_mkdir",
+                "file_remove",
+                "file_rename",
+                "file_upload",
                 "key_down",
                 "key_press",
                 "key_up",
@@ -943,5 +1209,30 @@ mod tests {
     async fn desktop_disconnect_without_session_reports_not_connected() {
         let result = McpServer::new().desktop_disconnect().await;
         assert_eq!(text_of(&result), "not connected");
+    }
+
+    #[tokio::test]
+    async fn file_list_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .file_list(Parameters(FileListArgs {
+                path: None,
+                include_hidden: false,
+                keyword: None,
+                limit: None,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn file_upload_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .file_upload(Parameters(FileUploadArgs {
+                local_path: "/tmp/a".to_owned(),
+                remote_path: "/tmp/a".to_owned(),
+                overwrite: true,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
     }
 }

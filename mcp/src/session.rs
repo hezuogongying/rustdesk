@@ -4,9 +4,9 @@ use std::{
 };
 
 use base::message_proto::{
-    key_event, login_response, message, misc, permission_info::Permission, CaptureDisplays,
-    Clipboard, ClipboardFormat, ControlKey, DisplayInfo, KeyEvent, LoginRequest, Message, Misc,
-    MouseEvent, PeerInfo, PublicKey, ScreenshotRequest, SwitchDisplay,
+    key_event, login_request, login_response, message, misc, permission_info::Permission,
+    CaptureDisplays, Clipboard, ClipboardFormat, ControlKey, DisplayInfo, FileTransfer, KeyEvent,
+    LoginRequest, Message, Misc, MouseEvent, PeerInfo, PublicKey, ScreenshotRequest, SwitchDisplay,
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{crypto, input, rendezvous};
 
+#[derive(Clone)]
 pub struct SessionConfig {
     pub peer_id: String,
     pub password: String,
@@ -317,7 +318,7 @@ fn login_error(error: &str) -> anyhow::Error {
     }
 }
 
-async fn peer_handshake(
+pub(crate) async fn peer_handshake(
     conn: &mut Stream,
     peer_id: &str,
     signed_id_pk: &[u8],
@@ -379,6 +380,30 @@ async fn login(
     conn: &mut Stream,
     cfg: &SessionConfig,
 ) -> ResultType<(PeerInfo, HashMap<i32, bool>)> {
+    login_with(conn, cfg, None).await
+}
+
+pub(crate) async fn login_file(
+    conn: &mut Stream,
+    cfg: &SessionConfig,
+) -> ResultType<(PeerInfo, HashMap<i32, bool>)> {
+    login_with(
+        conn,
+        cfg,
+        Some(FileTransfer {
+            dir: String::new(),
+            show_hidden: false,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+async fn login_with(
+    conn: &mut Stream,
+    cfg: &SessionConfig,
+    file_transfer: Option<FileTransfer>,
+) -> ResultType<(PeerInfo, HashMap<i32, bool>)> {
     let bytes = match timeout(READ_TIMEOUT, conn.next()).await {
         Ok(Some(Ok(bytes))) => bytes,
         Ok(Some(Err(err))) => return Err(err.into()),
@@ -404,6 +429,7 @@ async fn login(
         my_platform: whoami::platform().to_string(),
         version: rendezvous::PROTOCOL_VERSION.to_owned(),
         session_id: rand::random::<u64>(),
+        union: file_transfer.map(login_request::Union::FileTransfer),
         ..Default::default()
     });
     conn.send(&msg_out).await?;
