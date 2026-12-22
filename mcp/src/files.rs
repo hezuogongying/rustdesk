@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,43 @@ pub struct FileSession {
 pub struct TransferReport {
     pub files: usize,
     pub bytes: u64,
+}
+
+#[derive(Default)]
+pub struct TransferProgress {
+    cancelled: AtomicBool,
+    transferred: AtomicU64,
+    total: AtomicU64,
+}
+
+impl TransferProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::SeqCst);
+    }
+
+    pub fn add_transferred(&self, bytes: u64) {
+        self.transferred.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, bool) {
+        (
+            self.transferred.load(Ordering::SeqCst),
+            self.total.load(Ordering::SeqCst),
+            self.cancelled.load(Ordering::SeqCst),
+        )
+    }
 }
 
 impl FileSession {
@@ -325,6 +362,17 @@ impl FileSession {
         remote_path: &str,
         overwrite: bool,
     ) -> ResultType<TransferReport> {
+        self.upload_with_progress(local_path, remote_path, overwrite, None)
+            .await
+    }
+
+    pub async fn upload_with_progress(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+        overwrite: bool,
+        progress: Option<&TransferProgress>,
+    ) -> ResultType<TransferReport> {
         let local_meta = tokio::fs::metadata(local_path)
             .await
             .map_err(|err| anyhow!("cannot read local path {local_path}: {err}"))?;
@@ -350,6 +398,9 @@ impl FileSession {
         let files = job.files().clone();
         let files_count = files.len();
         let total_size = job.total_size();
+        if let Some(progress) = progress {
+            progress.set_total(total_size);
+        }
         let mut conn = self.take_stream().await?;
         let result = async {
             self.send_msg(
@@ -361,6 +412,11 @@ impl FileSession {
             let mut done_sent = false;
             let mut blocks_sent: u32 = 0;
             loop {
+                if progress.is_some_and(|progress| progress.is_cancelled()) {
+                    let _ = self.send_msg(&mut conn, &cancel_message(id)).await;
+                    self.mark_dead();
+                    bail!("transfer cancelled");
+                }
                 if done_sent {
                     let msg = self
                         .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file upload completion")
@@ -434,7 +490,11 @@ impl FileSession {
                 }
                 match job.read().await? {
                     Some(block) => {
+                        let block_len = block.data.len() as u64;
                         self.send_msg(&mut conn, &fs::new_block(block)).await?;
+                        if let Some(progress) = progress {
+                            progress.add_transferred(block_len);
+                        }
                         blocks_sent = blocks_sent.wrapping_add(1);
                         if blocks_sent.is_multiple_of(32) {
                             if let Some(msg) = next_message(&mut conn, 1).await? {
@@ -477,6 +537,17 @@ impl FileSession {
         local_path: &str,
         overwrite: bool,
     ) -> ResultType<TransferReport> {
+        self.download_with_progress(remote_path, local_path, overwrite, None)
+            .await
+    }
+
+    pub async fn download_with_progress(
+        &self,
+        remote_path: &str,
+        local_path: &str,
+        overwrite: bool,
+        progress: Option<&TransferProgress>,
+    ) -> ResultType<TransferReport> {
         validate_download_name(remote_path, self.peer_is_windows)?;
         let id = fs::get_next_job_id();
         let mut job = TransferJob::new_write(
@@ -501,6 +572,11 @@ impl FileSession {
             let mut files_count = 0usize;
             let mut total_size = 0u64;
             loop {
+                if progress.is_some_and(|progress| progress.is_cancelled()) {
+                    let _ = self.send_msg(&mut conn, &cancel_message(id)).await;
+                    self.mark_dead();
+                    bail!("transfer cancelled");
+                }
                 let msg = self
                     .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file download")
                     .await?;
@@ -513,6 +589,9 @@ impl FileSession {
                             } else {
                                 files_count = entries.len();
                                 total_size = entries.iter().map(|entry| entry.size).sum();
+                                if let Some(progress) = progress {
+                                    progress.set_total(total_size);
+                                }
                                 job.set_files(entries)?;
                                 if !overwrite {
                                     for index in 0..files_count {
@@ -546,7 +625,11 @@ impl FileSession {
                             self.send_msg(&mut conn, &fs::new_send_confirm(req)).await?;
                         }
                         Some(file_response::Union::Block(block)) if block.id == id => {
+                            let block_len = block.data.len() as u64;
                             job.write(block).await?;
+                            if let Some(progress) = progress {
+                                progress.add_transferred(block_len);
+                            }
                         }
                         Some(file_response::Union::Done(done)) if done.id == id => {
                             if empty_dir {
@@ -690,8 +773,9 @@ pub fn is_dir_entry(entry: &FileEntry) -> bool {
 pub fn filter_entries(
     entries: &[FileEntry],
     keyword: Option<&str>,
+    offset: usize,
     limit: Option<usize>,
-) -> (Vec<FileEntry>, usize, bool) {
+) -> (Vec<FileEntry>, usize, bool, usize, bool) {
     let keyword = keyword.map(str::trim).filter(|value| !value.is_empty());
     let matched: Vec<&FileEntry> = entries
         .iter()
@@ -704,12 +788,14 @@ pub fn filter_entries(
         })
         .collect();
     let total = matched.len();
+    let remaining = matched.into_iter().skip(offset);
     let selected: Vec<FileEntry> = match limit {
-        Some(limit) => matched.into_iter().take(limit).cloned().collect(),
-        None => matched.into_iter().cloned().collect(),
+        Some(limit) => remaining.take(limit).cloned().collect(),
+        None => remaining.cloned().collect(),
     };
-    let truncated = selected.len() < total;
-    (selected, total, truncated)
+    let next_offset = offset.saturating_add(selected.len());
+    let has_more = next_offset < total;
+    (selected, total, has_more, next_offset, has_more)
 }
 
 pub fn join_remote_path(base: &str, name: &str, peer_windows: bool) -> String {
@@ -759,13 +845,44 @@ mod tests {
             entry("beta.txt", FileType::File),
             entry("ALPHA2", FileType::Dir),
         ];
-        let (all, total, truncated) = filter_entries(&entries, None, None);
-        assert_eq!((all.len(), total, truncated), (3, 3, false));
-        let (filtered, total, truncated) = filter_entries(&entries, Some("alpha"), None);
-        assert_eq!((filtered.len(), total, truncated), (2, 2, false));
+        let (all, total, truncated, next, more) = filter_entries(&entries, None, 0, None);
+        assert_eq!(
+            (all.len(), total, truncated, next, more),
+            (3, 3, false, 3, false)
+        );
+        let (filtered, total, truncated, next, more) =
+            filter_entries(&entries, Some("alpha"), 0, None);
+        assert_eq!(
+            (filtered.len(), total, truncated, next, more),
+            (2, 2, false, 2, false)
+        );
         assert_eq!(filtered[0].name, "Alpha.txt");
-        let (limited, total, truncated) = filter_entries(&entries, None, Some(2));
-        assert_eq!((limited.len(), total, truncated), (2, 3, true));
+        let (limited, total, truncated, next, more) = filter_entries(&entries, None, 0, Some(2));
+        assert_eq!(
+            (limited.len(), total, truncated, next, more),
+            (2, 3, true, 2, true)
+        );
+        let (page, total, truncated, next, more) = filter_entries(&entries, None, 2, Some(2));
+        assert_eq!(
+            (page.len(), total, truncated, next, more),
+            (1, 3, false, 3, false)
+        );
+        let (past, total, truncated, next, more) = filter_entries(&entries, None, 10, Some(2));
+        assert_eq!(
+            (past.len(), total, truncated, next, more),
+            (0, 3, false, 10, false)
+        );
+    }
+
+    #[test]
+    fn transfer_progress_tracks_bytes_and_cancel() {
+        let progress = TransferProgress::new();
+        progress.set_total(100);
+        progress.add_transferred(25);
+        assert_eq!(progress.snapshot(), (25, 100, false));
+        progress.cancel();
+        assert!(progress.is_cancelled());
+        assert_eq!(progress.snapshot(), (25, 100, true));
     }
 
     #[test]

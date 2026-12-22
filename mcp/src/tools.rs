@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use base::message_proto::{permission_info::Permission, ControlKey, DisplayInfo};
 use hbb_common::{
     anyhow::bail,
     base64::{engine::general_purpose::STANDARD, Engine},
+    uuid::Uuid,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -15,7 +16,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::{
-    files::{self, FileSession},
+    files::{self, FileSession, TransferProgress},
     input,
     session::{Session, SessionConfig, SessionState},
 };
@@ -27,6 +28,7 @@ pub struct McpServer {
     session: Mutex<Option<Arc<Session>>>,
     last_config: Mutex<Option<SessionConfig>>,
     file_session: Mutex<Option<Arc<FileSession>>>,
+    transfers: Mutex<HashMap<String, Arc<TransferEntry>>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -248,8 +250,132 @@ pub struct FileListArgs {
     #[schemars(description = "optional case-insensitive substring filter on entry names")]
     pub keyword: Option<String>,
     #[serde(default)]
+    #[schemars(description = "number of matching entries to skip; defaults to 0")]
+    pub offset: Option<usize>,
+    #[serde(default)]
     #[schemars(description = "maximum number of entries to return; omit for all")]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransferIdArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "transfer id returned by file_upload or file_download; omit for all transfers"
+    )]
+    pub transfer_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum TransferOutcome {
+    Running,
+    Done { files: usize, bytes: u64 },
+    Failed(String),
+    Cancelled,
+}
+
+struct TransferEntry {
+    id: String,
+    direction: &'static str,
+    local_path: String,
+    remote_path: String,
+    overwrite: bool,
+    progress: TransferProgress,
+    outcome: std::sync::Mutex<TransferOutcome>,
+    started_at: Instant,
+}
+
+impl TransferEntry {
+    fn new(
+        id: String,
+        direction: &'static str,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+    ) -> Self {
+        Self {
+            id,
+            direction,
+            local_path,
+            remote_path,
+            overwrite,
+            progress: TransferProgress::new(),
+            outcome: std::sync::Mutex::new(TransferOutcome::Running),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn set_outcome(&self, outcome: TransferOutcome) {
+        let mut guard = self.outcome.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = outcome;
+    }
+
+    fn outcome(&self) -> TransferOutcome {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn cancel(&self) -> bool {
+        if !matches!(self.outcome(), TransferOutcome::Running) || self.progress.is_cancelled() {
+            return false;
+        }
+        self.progress.cancel();
+        true
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let (transferred, total, _cancelled) = self.progress.snapshot();
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let speed = if elapsed > 0.0 {
+            transferred as f64 / elapsed
+        } else {
+            0.0
+        };
+        let percent = if total > 0 {
+            ((transferred.min(total) as f64 / total as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let remaining_secs = if speed > 0.0 && total > transferred {
+            Some(((total - transferred) as f64 / speed).ceil() as u64)
+        } else {
+            None
+        };
+        let outcome = self.outcome();
+        let status = match &outcome {
+            TransferOutcome::Running => "running",
+            TransferOutcome::Done { .. } => "done",
+            TransferOutcome::Failed(_) => "failed",
+            TransferOutcome::Cancelled => "cancelled",
+        };
+        let (files, bytes) = match &outcome {
+            TransferOutcome::Done { files, bytes } => (Some(*files), Some(*bytes)),
+            _ => (None, None),
+        };
+        let error = match &outcome {
+            TransferOutcome::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        json!({
+            "transfer_id": self.id,
+            "direction": self.direction,
+            "status": status,
+            "local_path": self.local_path,
+            "remote_path": self.remote_path,
+            "overwrite": self.overwrite,
+            "files": files,
+            "bytes": bytes,
+            "transferred_bytes": transferred,
+            "total_bytes": total,
+            "percent": percent,
+            "speed_bytes_per_sec": speed.round() as u64,
+            "elapsed_secs": elapsed,
+            "remaining_secs": remaining_secs,
+            "error": error,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -399,6 +525,7 @@ impl McpServer {
             session: Mutex::new(None),
             last_config: Mutex::new(None),
             file_session: Mutex::new(None),
+            transfers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -438,6 +565,72 @@ impl McpServer {
         };
         *self.file_session.lock().await = Some(session.clone());
         Ok(session)
+    }
+
+    async fn start_transfer(
+        &self,
+        direction: &'static str,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+    ) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let id = Uuid::new_v4().to_string();
+        let entry = Arc::new(TransferEntry::new(
+            id.clone(),
+            direction,
+            local_path.clone(),
+            remote_path.clone(),
+            overwrite,
+        ));
+        let state = entry.to_json();
+        self.transfers.lock().await.insert(id, entry.clone());
+        let task_entry = entry;
+        tokio::spawn(async move {
+            let result = if direction == "upload" {
+                session
+                    .upload_with_progress(
+                        &local_path,
+                        &remote_path,
+                        overwrite,
+                        Some(&task_entry.progress),
+                    )
+                    .await
+            } else {
+                session
+                    .download_with_progress(
+                        &remote_path,
+                        &local_path,
+                        overwrite,
+                        Some(&task_entry.progress),
+                    )
+                    .await
+            };
+            let outcome = match result {
+                Ok(report) => {
+                    if task_entry.progress.is_cancelled() {
+                        TransferOutcome::Cancelled
+                    } else {
+                        TransferOutcome::Done {
+                            files: report.files,
+                            bytes: report.bytes,
+                        }
+                    }
+                }
+                Err(err) => {
+                    if task_entry.progress.is_cancelled() {
+                        TransferOutcome::Cancelled
+                    } else {
+                        TransferOutcome::Failed(err.to_string())
+                    }
+                }
+            };
+            task_entry.set_outcome(outcome);
+        });
+        CallToolResult::success(vec![ContentBlock::text(state.to_string())])
     }
 
     pub fn tool_names() -> Vec<String> {
@@ -502,6 +695,14 @@ impl McpServer {
     )]
     async fn desktop_disconnect(&self) -> CallToolResult {
         *self.last_config.lock().await = None;
+        let running: Vec<Arc<TransferEntry>> = {
+            let transfers = self.transfers.lock().await;
+            transfers.values().cloned().collect()
+        };
+        for entry in running {
+            entry.progress.cancel();
+        }
+        self.transfers.lock().await.clear();
         drop(self.file_session.lock().await.take());
         let session = self.session.lock().await.take();
         let Some(session) = session else {
@@ -971,8 +1172,9 @@ impl McpServer {
             Ok(dir) => dir,
             Err(err) => return tool_error(err.to_string()),
         };
-        let (entries, total, truncated) =
-            files::filter_entries(&dir.entries, args.keyword.as_deref(), args.limit);
+        let offset = args.offset.unwrap_or(0);
+        let (entries, total, truncated, next_offset, has_more) =
+            files::filter_entries(&dir.entries, args.keyword.as_deref(), offset, args.limit);
         let entries: Vec<serde_json::Value> = entries
             .iter()
             .map(|entry| {
@@ -988,9 +1190,12 @@ impl McpServer {
             .collect();
         let meta = json!({
             "path": dir.path,
+            "offset": offset,
             "count": entries.len(),
             "total": total,
             "truncated": truncated,
+            "next_offset": next_offset,
+            "has_more": has_more,
             "entries": entries,
         });
         CallToolResult::success(vec![ContentBlock::text(meta.to_string())])
@@ -1049,63 +1254,104 @@ impl McpServer {
 
     #[tool(
         name = "file_upload",
-        description = "Upload a local file or directory to the remote peer over a RustDesk file-transfer connection. remote_path is the exact destination path (file path or directory path)."
+        description = "Start uploading a local file or directory to the remote peer over a RustDesk file-transfer connection. Returns a transfer_id immediately; poll file_transfer_state for progress. remote_path is the exact destination path (file path or directory path)."
     )]
     async fn file_upload(&self, Parameters(args): Parameters<FileUploadArgs>) -> CallToolResult {
-        let session = match self.file_session().await {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let report = match session
-            .upload(&args.local_path, &args.remote_path, args.overwrite)
+        self.start_transfer("upload", args.local_path, args.remote_path, args.overwrite)
             .await
-        {
-            Ok(report) => report,
-            Err(err) => return tool_error(err.to_string()),
-        };
-        CallToolResult::success(vec![ContentBlock::text(
-            json!({
-                "uploaded": true,
-                "local_path": args.local_path,
-                "remote_path": args.remote_path,
-                "overwrite": args.overwrite,
-                "files": report.files,
-                "bytes": report.bytes,
-            })
-            .to_string(),
-        )])
     }
 
     #[tool(
         name = "file_download",
-        description = "Download a remote file or directory to the local machine over a RustDesk file-transfer connection. local_path is the exact destination path (file path or directory path)."
+        description = "Start downloading a remote file or directory to the local machine over a RustDesk file-transfer connection. Returns a transfer_id immediately; poll file_transfer_state for progress. local_path is the exact destination path (file path or directory path)."
     )]
     async fn file_download(
         &self,
         Parameters(args): Parameters<FileDownloadArgs>,
     ) -> CallToolResult {
-        let session = match self.file_session().await {
-            Ok(session) => session,
-            Err(error) => return error,
+        self.start_transfer(
+            "download",
+            args.local_path,
+            args.remote_path,
+            args.overwrite,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "file_transfer_state",
+        description = "Report progress, speed and status of a file transfer task, or list all tasks when transfer_id is omitted."
+    )]
+    async fn file_transfer_state(
+        &self,
+        Parameters(args): Parameters<TransferIdArgs>,
+    ) -> CallToolResult {
+        let value = {
+            let transfers = self.transfers.lock().await;
+            match args.transfer_id {
+                Some(id) => match transfers.get(&id) {
+                    Some(entry) => entry.to_json(),
+                    None => return tool_error(format!("transfer not found: {id}")),
+                },
+                None => {
+                    let mut entries: Vec<Arc<TransferEntry>> =
+                        transfers.values().cloned().collect();
+                    entries.sort_by(|a, b| {
+                        a.started_at
+                            .cmp(&b.started_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    let items: Vec<serde_json::Value> =
+                        entries.iter().map(|entry| entry.to_json()).collect();
+                    json!({ "transfers": items, "count": items.len() })
+                }
+            }
         };
-        let report = match session
-            .download(&args.remote_path, &args.local_path, args.overwrite)
-            .await
-        {
-            Ok(report) => report,
-            Err(err) => return tool_error(err.to_string()),
-        };
-        CallToolResult::success(vec![ContentBlock::text(
-            json!({
-                "downloaded": true,
-                "remote_path": args.remote_path,
-                "local_path": args.local_path,
-                "overwrite": args.overwrite,
-                "files": report.files,
-                "bytes": report.bytes,
-            })
-            .to_string(),
-        )])
+        CallToolResult::success(vec![ContentBlock::text(value.to_string())])
+    }
+
+    #[tool(
+        name = "file_transfer_cancel",
+        description = "Request cancellation of one file transfer task, or all running tasks when transfer_id is omitted."
+    )]
+    async fn file_transfer_cancel(
+        &self,
+        Parameters(args): Parameters<TransferIdArgs>,
+    ) -> CallToolResult {
+        match args.transfer_id {
+            Some(id) => {
+                let entry = {
+                    let transfers = self.transfers.lock().await;
+                    transfers.get(&id).cloned()
+                };
+                let Some(entry) = entry else {
+                    return tool_error(format!("transfer not found: {id}"));
+                };
+                let requested = entry.cancel();
+                CallToolResult::success(vec![ContentBlock::text(
+                    json!({
+                        "transfer_id": id,
+                        "cancel_requested": requested,
+                        "state": entry.to_json(),
+                    })
+                    .to_string(),
+                )])
+            }
+            None => {
+                let entries: Vec<Arc<TransferEntry>> = {
+                    let transfers = self.transfers.lock().await;
+                    transfers.values().cloned().collect()
+                };
+                let cancelled: Vec<String> = entries
+                    .iter()
+                    .filter(|entry| entry.cancel())
+                    .map(|entry| entry.id.clone())
+                    .collect();
+                CallToolResult::success(vec![ContentBlock::text(
+                    json!({ "cancel_requested": cancelled, "count": cancelled.len() }).to_string(),
+                )])
+            }
+        }
     }
 }
 
@@ -1142,6 +1388,8 @@ mod tests {
                 "file_mkdir",
                 "file_remove",
                 "file_rename",
+                "file_transfer_cancel",
+                "file_transfer_state",
                 "file_upload",
                 "key_down",
                 "key_press",
@@ -1218,6 +1466,7 @@ mod tests {
                 path: None,
                 include_hidden: false,
                 keyword: None,
+                offset: None,
                 limit: None,
             }))
             .await;

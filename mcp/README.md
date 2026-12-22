@@ -31,12 +31,14 @@ all logs go to stderr.
 | `desktop_state` | Report connection state, displays, permissions and the last clipboard flag |
 | `desktop_disconnect` | Close the current session |
 | `desktop_screenshot` | Capture a display as PNG (returned as image content, optionally written to a file) |
-| `file_list` | List a remote directory, optionally filtering by `keyword` or limiting with `limit` |
+| `file_list` | List a remote directory, optionally filtering by `keyword` and paginating with `offset`/`limit` |
 | `file_mkdir` | Create a remote directory, including missing parents |
 | `file_rename` | Rename a remote file or directory |
 | `file_remove` | Remove a remote file or directory (`recursive` for directories) |
-| `file_upload` | Upload a local file or directory to an exact remote path |
-| `file_download` | Download a remote file or directory to an exact local path |
+| `file_upload` | Start an asynchronous upload of a local file or directory to an exact remote path; returns a `transfer_id` |
+| `file_download` | Start an asynchronous download of a remote file or directory to an exact local path; returns a `transfer_id` |
+| `file_transfer_state` | Query one file transfer or all transfers (progress, speed, status) |
+| `file_transfer_cancel` | Cancel one running file transfer or all running transfers |
 | `mouse_move` | Move the pointer to a point |
 | `mouse_click` | Move, press and release a button |
 | `mouse_double_click` | Move and double-click |
@@ -73,15 +75,35 @@ connections. Only one file operation runs at a time.
 
 `file_upload(local_path, remote_path)` and `file_download(remote_path,
 local_path)` use exact destination paths: a file source maps to a file path, a
-directory source maps to a directory path. Transfers are synchronous.
-`overwrite` defaults to true; with `overwrite: false`, an existing target fails
-before data is written. `file_list` returns entries with `name`, `type`
-(`file`, `dir`, `dir_link`, `drive`, `file_link`), `is_dir`, `size`,
-`modified_time` and `hidden`.
+directory source maps to a directory path. Both start an asynchronous transfer
+and return a `transfer_id` immediately. Poll `file_transfer_state` (with or
+without a `transfer_id`) for `status`, transferred/total bytes, percent, speed,
+elapsed and remaining seconds; cancel with `file_transfer_cancel` (one id or
+all running transfers). `overwrite` defaults to true; with `overwrite: false`,
+an existing target fails before data is written.
+
+`file_list` supports `keyword` (case-insensitive substring), `offset` and
+`limit`, and returns entries with `name`, `type` (`file`, `dir`, `dir_link`,
+`drive`, `file_link`), `is_dir`, `size`, `modified_time` and `hidden`, plus
+`path`, `count`, `total`, `truncated`, `offset`, `next_offset` and `has_more`.
+
+Only one file operation runs on the file-transfer connection at a time; a
+second concurrent file call fails with `another file operation is in progress`.
+Cancelling a transfer marks the file connection unusable and the next file
+operation reconnects automatically. Transfer state is held in memory and is
+lost when the server restarts.
 
 Recursive `file_remove` lists all files under the directory, removes the files
 one by one, then removes the remaining directories, because RustDesk's own
 recursive directory removal only removes empty directories.
+
+## Borrowed from AweSun MCP and PR #16470
+
+From AweSun MCP: asynchronous file transfers (`transfer_id`, state with speed
+and remaining time, cancel) and `file_list` paging (`keyword`/`offset`/`limit`).
+Not adopted: `control_connect(type=file)` (file tools reuse `desktop_connect`
+credentials and open the transfer connection automatically) and a concurrent
+transfer queue.
 
 ## Borrowed from PR #16470
 
@@ -146,8 +168,11 @@ above is this machine's.
   parsed and dropped); this is inherent to how RustDesk serves screenshots.
 - The controlled peer must have `enable-keyboard` / `enable-clipboard` turned on.
 - File tools need `desktop_connect` first and require the peer to allow file
-  transfer. Transfers are synchronous with no progress, cancellation or resume;
-  a large file blocks the tool call until it completes.
+  transfer. Transfers run in the background with `file_transfer_state` and
+  `file_transfer_cancel`, but only one file operation runs at a time (another
+  call fails with `another file operation is in progress`). Cancelling
+  invalidates the file connection; it reconnects on the next call. Transfers
+  are not resumed and transfer history is kept only in memory.
 - Directory transfers recreate files but not empty subdirectories. Leftover
   `.download` / `.digest` files from an interrupted earlier transfer are not
   resumed or removed automatically.
