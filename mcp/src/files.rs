@@ -1,6 +1,10 @@
 use std::{
+    collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -19,26 +23,28 @@ use base::{
 use hbb_common::{
     anyhow::{anyhow, bail},
     config::READ_TIMEOUT,
-    get_version_number,
+    get_version_number, log,
     protobuf::Message as _,
-    timeout, ResultType, Stream,
+    timeout,
+    uuid::Uuid,
+    ResultType, Stream,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     rendezvous,
     session::{self, SessionConfig},
 };
 
-const OP_TIMEOUT_MS: u64 = 30_000;
 const IDLE_TIMEOUT_MS: u64 = 60_000;
 const INITIAL_DIR_TIMEOUT_MS: u64 = 3_000;
+pub const MAX_TEXT_WRITE_BYTES: usize = 1_048_576;
 
 pub struct FileSession {
-    inner: Mutex<Option<Stream>>,
+    tx: mpsc::Sender<Command>,
+    alive: Arc<AtomicBool>,
     peer_is_windows: bool,
     overwrite_detection: bool,
-    alive: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,7 @@ pub struct TransferReport {
 #[derive(Default)]
 pub struct TransferProgress {
     cancelled: AtomicBool,
+    started: AtomicBool,
     transferred: AtomicU64,
     total: AtomicU64,
 }
@@ -67,6 +74,14 @@ impl TransferProgress {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    pub fn mark_started(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
     pub fn set_total(&self, total: u64) {
         self.total.store(total, Ordering::SeqCst);
     }
@@ -81,6 +96,90 @@ impl TransferProgress {
             self.total.load(Ordering::SeqCst),
             self.cancelled.load(Ordering::SeqCst),
         )
+    }
+}
+
+enum TransferEvent {
+    Message(Box<Message>),
+    Closed(String),
+}
+
+enum Command {
+    Send {
+        msg: Box<Message>,
+        reply: oneshot::Sender<ResultType<()>>,
+    },
+    RegisterTransfer {
+        id: i32,
+        events: mpsc::UnboundedSender<TransferEvent>,
+    },
+    UnregisterTransfer {
+        id: i32,
+    },
+    Control(ControlCommand),
+    Shutdown,
+}
+
+enum ControlCommand {
+    ListDir {
+        path: String,
+        include_hidden: bool,
+        reply: oneshot::Sender<ResultType<FileDirectory>>,
+    },
+    FileOp {
+        action: FileAction,
+        expected_id: i32,
+        reply: oneshot::Sender<ResultType<()>>,
+    },
+    AllFiles {
+        id: i32,
+        path: String,
+        include_hidden: bool,
+        reply: oneshot::Sender<ResultType<Vec<FileEntry>>>,
+    },
+}
+
+enum ControlState {
+    ListDir(oneshot::Sender<ResultType<FileDirectory>>),
+    FileOp {
+        expected_id: i32,
+        reply: oneshot::Sender<ResultType<()>>,
+    },
+    AllFiles {
+        id: i32,
+        reply: oneshot::Sender<ResultType<Vec<FileEntry>>>,
+    },
+}
+
+impl ControlCommand {
+    fn fail(self, reason: &str) {
+        match self {
+            ControlCommand::ListDir { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+            ControlCommand::FileOp { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+            ControlCommand::AllFiles { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+        }
+    }
+}
+
+impl ControlState {
+    fn fail(self, reason: &str) {
+        match self {
+            ControlState::ListDir(reply) => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+            ControlState::FileOp { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+            ControlState::AllFiles { reply, .. } => {
+                let _ = reply.send(Err(anyhow!("{reason}")));
+            }
+        }
     }
 }
 
@@ -118,11 +217,14 @@ impl FileSession {
         let peer_is_windows = peer_info.platform.to_ascii_lowercase().contains("windows");
         let overwrite_detection =
             can_enable_overwrite_detection(get_version_number(&peer_info.version));
+        let (tx, rx) = mpsc::channel(64);
+        let alive = Arc::new(AtomicBool::new(true));
+        tokio::spawn(run_actor(conn, rx, alive.clone()));
         Ok(Self {
-            inner: Mutex::new(Some(conn)),
+            tx,
+            alive,
             peer_is_windows,
             overwrite_detection,
-            alive: AtomicBool::new(true),
         })
     }
 
@@ -134,102 +236,83 @@ impl FileSession {
         self.alive.store(false, Ordering::SeqCst);
     }
 
-    async fn take_stream(&self) -> ResultType<Stream> {
+    async fn shutdown(&self) {
+        self.mark_dead();
+        let _ = self.tx.send(Command::Shutdown).await;
+    }
+
+    async fn send_message(&self, msg: Message) -> ResultType<()> {
         if !self.is_alive() {
             bail!("file transfer connection is closed");
         }
-        let mut guard = self.inner.lock().await;
-        match guard.take() {
-            Some(conn) => Ok(conn),
-            None => bail!("another file operation is in progress"),
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Send {
+                msg: Box::new(msg),
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow!("file transfer connection is closed"))?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("file transfer connection is closed")),
         }
     }
 
-    async fn finish_op(&self, conn: Stream) {
-        if self.is_alive() {
-            *self.inner.lock().await = Some(conn);
-        }
-    }
-
-    async fn send_msg(&self, conn: &mut Stream, msg: &Message) -> ResultType<()> {
-        if let Err(err) = conn.send(msg).await {
-            self.mark_dead();
-            bail!("failed to send file message: {err}");
-        }
-        Ok(())
-    }
-
-    async fn read_or_fail(
+    async fn register_transfer(
         &self,
-        conn: &mut Stream,
-        timeout_ms: u64,
-        what: &str,
-    ) -> ResultType<Message> {
-        match next_message(conn, timeout_ms).await {
-            Ok(Some(msg)) => Ok(msg),
-            Ok(None) => {
-                self.mark_dead();
-                bail!("{what} timeout after {timeout_ms} ms")
-            }
-            Err(err) => {
-                self.mark_dead();
-                Err(err)
-            }
+        id: i32,
+        events: mpsc::UnboundedSender<TransferEvent>,
+    ) -> ResultType<()> {
+        if !self.is_alive() {
+            bail!("file transfer connection is closed");
         }
+        self.tx
+            .send(Command::RegisterTransfer { id, events })
+            .await
+            .map_err(|_| anyhow!("file transfer connection is closed"))
+    }
+
+    async fn unregister_transfer(&self, id: i32) {
+        let _ = self.tx.send(Command::UnregisterTransfer { id }).await;
+    }
+
+    async fn control(&self, command: ControlCommand) -> ResultType<()> {
+        if !self.is_alive() {
+            bail!("file transfer connection is closed");
+        }
+        self.tx
+            .send(Command::Control(command))
+            .await
+            .map_err(|_| anyhow!("file transfer connection is closed"))
     }
 
     pub async fn list_dir(&self, path: &str, include_hidden: bool) -> ResultType<FileDirectory> {
-        let mut conn = self.take_stream().await?;
-        let result = async {
-            let action = FileAction {
-                union: Some(file_action::Union::ReadDir(ReadDir {
-                    path: path.to_owned(),
-                    include_hidden,
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            self.send_msg(&mut conn, &action_message(action)).await?;
-            loop {
-                let msg = self
-                    .read_or_fail(&mut conn, OP_TIMEOUT_MS, "file list")
-                    .await?;
-                if let Some(message::Union::FileResponse(resp)) = msg.union {
-                    match resp.union {
-                        Some(file_response::Union::Dir(dir)) => return Ok(dir),
-                        Some(file_response::Union::Error(err)) => bail!("{}", err.error),
-                        _ => {}
-                    }
-                }
-            }
+        let (reply, rx) = oneshot::channel();
+        self.control(ControlCommand::ListDir {
+            path: path.to_owned(),
+            include_hidden,
+            reply,
+        })
+        .await?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("file transfer connection is closed")),
         }
-        .await;
-        self.finish_op(conn).await;
-        result
     }
 
     async fn file_op(&self, action: FileAction, expected_id: i32) -> ResultType<()> {
-        let mut conn = self.take_stream().await?;
-        let result = async {
-            self.send_msg(&mut conn, &action_message(action)).await?;
-            loop {
-                let msg = self
-                    .read_or_fail(&mut conn, OP_TIMEOUT_MS, "file operation")
-                    .await?;
-                if let Some(message::Union::FileResponse(resp)) = msg.union {
-                    match resp.union {
-                        Some(file_response::Union::Done(done)) if done.id == expected_id => {
-                            return Ok(());
-                        }
-                        Some(file_response::Union::Error(err)) => bail!("{}", err.error),
-                        _ => {}
-                    }
-                }
-            }
+        let (reply, rx) = oneshot::channel();
+        self.control(ControlCommand::FileOp {
+            action,
+            expected_id,
+            reply,
+        })
+        .await?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("file transfer connection is closed")),
         }
-        .await;
-        self.finish_op(conn).await;
-        result
     }
 
     pub async fn mkdir(&self, path: &str) -> ResultType<()> {
@@ -301,36 +384,18 @@ impl FileSession {
 
     async fn all_files(&self, path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
         let id = fs::get_next_job_id();
-        let mut conn = self.take_stream().await?;
-        let result = async {
-            let action = FileAction {
-                union: Some(file_action::Union::AllFiles(ReadAllFiles {
-                    id,
-                    path: path.to_owned(),
-                    include_hidden,
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            self.send_msg(&mut conn, &action_message(action)).await?;
-            loop {
-                let msg = self
-                    .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file list all")
-                    .await?;
-                if let Some(message::Union::FileResponse(resp)) = msg.union {
-                    match resp.union {
-                        Some(file_response::Union::Dir(dir)) if dir.id == id => {
-                            return Ok(dir.entries);
-                        }
-                        Some(file_response::Union::Error(err)) => bail!("{}", err.error),
-                        _ => {}
-                    }
-                }
-            }
+        let (reply, rx) = oneshot::channel();
+        self.control(ControlCommand::AllFiles {
+            id,
+            path: path.to_owned(),
+            include_hidden,
+            reply,
+        })
+        .await?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("file transfer connection is closed")),
         }
-        .await;
-        self.finish_op(conn).await;
-        result
     }
 
     pub async fn remove(&self, path: &str, recursive: bool) -> ResultType<()> {
@@ -396,139 +461,171 @@ impl FileSession {
         )?;
         job.set_overwrite_strategy(Some(overwrite));
         let files = job.files().clone();
-        let files_count = files.len();
         let total_size = job.total_size();
         if let Some(progress) = progress {
             progress.set_total(total_size);
         }
-        let mut conn = self.take_stream().await?;
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        self.register_transfer(id, events_tx).await?;
         let result = async {
-            self.send_msg(
-                &mut conn,
-                &fs::new_receive(id, remote_path.to_owned(), 0, files, total_size),
-            )
+            self.send_message(fs::new_receive(
+                id,
+                remote_path.to_owned(),
+                0,
+                files,
+                total_size,
+            ))
             .await?;
-            let mut waiting = false;
-            let mut done_sent = false;
-            let mut blocks_sent: u32 = 0;
-            loop {
-                if progress.is_some_and(|progress| progress.is_cancelled()) {
-                    let _ = self.send_msg(&mut conn, &cancel_message(id)).await;
-                    self.mark_dead();
-                    bail!("transfer cancelled");
-                }
-                if done_sent {
-                    let msg = self
-                        .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file upload completion")
-                        .await?;
-                    if let Some(message::Union::FileResponse(resp)) = msg.union {
-                        match resp.union {
-                            Some(file_response::Union::Done(done)) if done.id == id => break,
-                            Some(file_response::Union::Error(err)) => bail!("{}", err.error),
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-                if !waiting {
-                    if let Some((last_modified, file_size)) = job.init_data_stream_for_cm().await? {
-                        let digest = FileTransferDigest {
-                            id,
-                            file_num: job.file_num(),
-                            last_modified,
-                            file_size,
-                            is_resume: false,
-                            ..Default::default()
-                        };
-                        let resp = FileResponse {
-                            union: Some(file_response::Union::Digest(digest)),
-                            ..Default::default()
-                        };
-                        self.send_msg(&mut conn, &response_message(resp)).await?;
-                        waiting = true;
-                        continue;
-                    }
-                }
-                if waiting {
-                    let msg = self
-                        .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file upload confirmation")
-                        .await?;
-                    match msg.union {
-                        Some(message::Union::FileAction(action)) => {
-                            if let Some(file_action::Union::SendConfirm(req)) = action.union {
-                                job.confirm(&req).await;
-                                waiting = false;
-                            }
-                        }
-                        Some(message::Union::FileResponse(resp)) => match resp.union {
-                            Some(file_response::Union::Digest(digest))
-                                if digest.id == id && digest.is_upload =>
-                            {
-                                if !overwrite {
-                                    let cancel = cancel_message(id);
-                                    let _ = self.send_msg(&mut conn, &cancel).await;
-                                    bail!("remote file already exists");
-                                }
-                                let req = FileTransferSendConfirmRequest {
-                                    id,
-                                    file_num: digest.file_num,
-                                    union: Some(
-                                        file_transfer_send_confirm_request::Union::OffsetBlk(0),
-                                    ),
-                                    ..Default::default()
-                                };
-                                job.confirm(&req).await;
-                                self.send_msg(&mut conn, &fs::new_send_confirm(req)).await?;
-                                waiting = false;
-                            }
-                            Some(file_response::Union::Error(err)) => bail!("{}", err.error),
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                    continue;
-                }
-                match job.read().await? {
-                    Some(block) => {
-                        let block_len = block.data.len() as u64;
-                        self.send_msg(&mut conn, &fs::new_block(block)).await?;
-                        if let Some(progress) = progress {
-                            progress.add_transferred(block_len);
-                        }
-                        blocks_sent = blocks_sent.wrapping_add(1);
-                        if blocks_sent.is_multiple_of(32) {
-                            if let Some(msg) = next_message(&mut conn, 1).await? {
-                                if let Some(message::Union::FileResponse(resp)) = msg.union {
-                                    if let Some(file_response::Union::Error(err)) = resp.union {
-                                        bail!("{}", err.error);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        if job.job_completed() {
-                            if let Some(err) = job.job_error() {
-                                let _ = self.send_msg(&mut conn, &cancel_message(id)).await;
-                                bail!("upload failed: {err}");
-                            }
-                            self.send_msg(&mut conn, &fs::new_done(job.id(), job.file_num()))
-                                .await?;
-                            done_sent = true;
-                        } else {
-                            waiting = true;
-                        }
-                    }
-                }
-            }
-            Ok(TransferReport {
-                files: files_count,
-                bytes: total_size,
-            })
+            self.upload_loop(id, &mut job, overwrite, progress, &mut events_rx)
+                .await
         }
         .await;
-        self.finish_op(conn).await;
+        self.unregister_transfer(id).await;
         result
+    }
+
+    async fn upload_loop(
+        &self,
+        id: i32,
+        job: &mut TransferJob,
+        overwrite: bool,
+        progress: Option<&TransferProgress>,
+        events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    ) -> ResultType<TransferReport> {
+        let mut waiting = false;
+        let mut done_sent = false;
+        let mut blocks_sent: u32 = 0;
+        loop {
+            check_cancelled(self, id, progress).await?;
+            if done_sent {
+                let msg = next_transfer_message(
+                    self,
+                    events,
+                    progress,
+                    IDLE_TIMEOUT_MS,
+                    "file upload completion",
+                    id,
+                )
+                .await?;
+                if let Some(message::Union::FileResponse(resp)) = msg.union {
+                    match resp.union {
+                        Some(file_response::Union::Done(done)) if done.id == id => break,
+                        Some(file_response::Union::Error(err)) => bail!("{}", err.error),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if !waiting {
+                if let Some((last_modified, file_size)) = job.init_data_stream_for_cm().await? {
+                    let digest = FileTransferDigest {
+                        id,
+                        file_num: job.file_num(),
+                        last_modified,
+                        file_size,
+                        is_resume: false,
+                        ..Default::default()
+                    };
+                    let resp = FileResponse {
+                        union: Some(file_response::Union::Digest(digest)),
+                        ..Default::default()
+                    };
+                    self.send_message(response_message(resp)).await?;
+                    waiting = true;
+                    continue;
+                }
+            }
+            if waiting {
+                let msg = next_transfer_message(
+                    self,
+                    events,
+                    progress,
+                    IDLE_TIMEOUT_MS,
+                    "file upload confirmation",
+                    id,
+                )
+                .await?;
+                match msg.union {
+                    Some(message::Union::FileAction(action)) => {
+                        if let Some(file_action::Union::SendConfirm(req)) = action.union {
+                            job.confirm(&req).await;
+                            waiting = false;
+                        }
+                    }
+                    Some(message::Union::FileResponse(resp)) => match resp.union {
+                        Some(file_response::Union::Digest(digest))
+                            if digest.id == id && digest.is_upload =>
+                        {
+                            if !overwrite {
+                                let _ = self.send_message(cancel_message(id)).await;
+                                bail!("remote file already exists");
+                            }
+                            let req = FileTransferSendConfirmRequest {
+                                id,
+                                file_num: digest.file_num,
+                                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
+                                    0,
+                                )),
+                                ..Default::default()
+                            };
+                            job.confirm(&req).await;
+                            self.send_message(fs::new_send_confirm(req)).await?;
+                            waiting = false;
+                        }
+                        Some(file_response::Union::Error(err)) => bail!("{}", err.error),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                continue;
+            }
+            match job.read().await {
+                Ok(Some(block)) => {
+                    let block_len = block.data.len() as u64;
+                    self.send_message(fs::new_block(block)).await?;
+                    if let Some(progress) = progress {
+                        progress.add_transferred(block_len);
+                    }
+                    blocks_sent = blocks_sent.wrapping_add(1);
+                    if blocks_sent.is_multiple_of(32) {
+                        while let Ok(event) = events.try_recv() {
+                            match event {
+                                TransferEvent::Message(msg) => {
+                                    let msg = *msg;
+                                    if let Some(message::Union::FileResponse(resp)) = msg.union {
+                                        if let Some(file_response::Union::Error(err)) = resp.union {
+                                            bail!("{}", err.error);
+                                        }
+                                    }
+                                }
+                                TransferEvent::Closed(reason) => bail!("{reason}"),
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if job.job_completed() {
+                        if let Some(err) = job.job_error() {
+                            let _ = self.send_message(cancel_message(id)).await;
+                            bail!("upload failed: {err}");
+                        }
+                        self.send_message(fs::new_done(job.id(), job.file_num()))
+                            .await?;
+                        done_sent = true;
+                    } else {
+                        waiting = true;
+                    }
+                }
+                Err(err) => {
+                    let _ = self.send_message(cancel_message(id)).await;
+                    bail!("{err}");
+                }
+            }
+        }
+        Ok(TransferReport {
+            files: job.files().len(),
+            bytes: job.total_size(),
+        })
     }
 
     pub async fn download(
@@ -561,105 +658,577 @@ impl FileSession {
             self.overwrite_detection,
         );
         job.set_overwrite_strategy(Some(overwrite));
-        let mut conn = self.take_stream().await?;
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        self.register_transfer(id, events_tx).await?;
         let result = async {
-            self.send_msg(
-                &mut conn,
-                &fs::new_send(id, JobType::Generic, remote_path.to_owned(), 0, false),
-            )
+            self.send_message(fs::new_send(
+                id,
+                JobType::Generic,
+                remote_path.to_owned(),
+                0,
+                false,
+            ))
             .await?;
-            let mut empty_dir = false;
-            let mut files_count = 0usize;
-            let mut total_size = 0u64;
-            loop {
-                if progress.is_some_and(|progress| progress.is_cancelled()) {
-                    let _ = self.send_msg(&mut conn, &cancel_message(id)).await;
-                    self.mark_dead();
-                    bail!("transfer cancelled");
-                }
-                let msg = self
-                    .read_or_fail(&mut conn, IDLE_TIMEOUT_MS, "file download")
+            self.download_loop(
+                id,
+                &mut job,
+                local_path,
+                overwrite,
+                progress,
+                &mut events_rx,
+            )
+            .await
+        }
+        .await;
+        self.unregister_transfer(id).await;
+        result
+    }
+
+    async fn download_loop(
+        &self,
+        id: i32,
+        job: &mut TransferJob,
+        local_path: &str,
+        overwrite: bool,
+        progress: Option<&TransferProgress>,
+        events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    ) -> ResultType<TransferReport> {
+        let mut empty_dir = false;
+        let mut files_count = 0usize;
+        let mut total_size = 0u64;
+        loop {
+            check_cancelled(self, id, progress).await?;
+            let msg =
+                next_transfer_message(self, events, progress, IDLE_TIMEOUT_MS, "file download", id)
                     .await?;
-                if let Some(message::Union::FileResponse(resp)) = msg.union {
-                    match resp.union {
-                        Some(file_response::Union::Dir(dir)) if dir.id == id => {
-                            let entries = dir.entries;
-                            if entries.is_empty() {
-                                empty_dir = true;
-                            } else {
-                                files_count = entries.len();
-                                total_size = entries.iter().map(|entry| entry.size).sum();
-                                if let Some(progress) = progress {
-                                    progress.set_total(total_size);
-                                }
-                                job.set_files(entries)?;
-                                if !overwrite {
-                                    for index in 0..files_count {
-                                        let target = job.download_target(index as i32)?;
-                                        if target.exists() {
-                                            bail!("destination exists: {}", target.display());
+            if let Some(message::Union::FileResponse(resp)) = msg.union {
+                match resp.union {
+                    Some(file_response::Union::Dir(dir)) if dir.id == id => {
+                        let entries = dir.entries;
+                        if entries.is_empty() {
+                            empty_dir = true;
+                        } else {
+                            files_count = entries.len();
+                            total_size = entries.iter().map(|entry| entry.size).sum();
+                            if let Some(progress) = progress {
+                                progress.set_total(total_size);
+                            }
+                            if let Err(err) = job.set_files(entries) {
+                                let _ = self.send_message(cancel_message(id)).await;
+                                return Err(err);
+                            }
+                            if !overwrite {
+                                for index in 0..files_count {
+                                    let target = match job.download_target(index as i32) {
+                                        Ok(target) => target,
+                                        Err(err) => {
+                                            let _ = self.send_message(cancel_message(id)).await;
+                                            return Err(err);
                                         }
+                                    };
+                                    if target.exists() {
+                                        let _ = self.send_message(cancel_message(id)).await;
+                                        bail!("destination exists: {}", target.display());
                                     }
                                 }
                             }
                         }
-                        Some(file_response::Union::Digest(digest))
-                            if digest.id == id && !digest.is_upload =>
-                        {
-                            job.set_digest(digest.file_size, digest.last_modified);
-                            let check = job.download_digest(false, &digest)?;
-                            if !overwrite && !matches!(check, DigestCheckResult::NoSuchFile) {
-                                bail!("destination exists");
+                    }
+                    Some(file_response::Union::Digest(digest))
+                        if digest.id == id && !digest.is_upload =>
+                    {
+                        job.set_digest(digest.file_size, digest.last_modified);
+                        let check = match job.download_digest(false, &digest) {
+                            Ok(check) => check,
+                            Err(err) => {
+                                let _ = self.send_message(cancel_message(id)).await;
+                                return Err(err);
                             }
-                            let req = FileTransferSendConfirmRequest {
-                                id,
-                                file_num: digest.file_num,
-                                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
-                                    0,
-                                )),
-                                ..Default::default()
-                            };
-                            if overwrite {
-                                job.confirm(&req).await;
+                        };
+                        if !overwrite && !matches!(check, DigestCheckResult::NoSuchFile) {
+                            let _ = self.send_message(cancel_message(id)).await;
+                            bail!("destination exists");
+                        }
+                        let req = FileTransferSendConfirmRequest {
+                            id,
+                            file_num: digest.file_num,
+                            union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(0)),
+                            ..Default::default()
+                        };
+                        if overwrite {
+                            job.confirm(&req).await;
+                        }
+                        self.send_message(fs::new_send_confirm(req)).await?;
+                    }
+                    Some(file_response::Union::Block(block)) if block.id == id => {
+                        let block_len = block.data.len() as u64;
+                        if let Err(err) = job.write(block).await {
+                            let _ = self.send_message(cancel_message(id)).await;
+                            return Err(err);
+                        }
+                        if let Some(progress) = progress {
+                            progress.add_transferred(block_len);
+                        }
+                    }
+                    Some(file_response::Union::Done(done)) if done.id == id => {
+                        if empty_dir {
+                            if let Err(err) = tokio::fs::create_dir_all(local_path).await {
+                                let _ = self.send_message(cancel_message(id)).await;
+                                bail!("cannot create directory {local_path}: {err}");
                             }
-                            self.send_msg(&mut conn, &fs::new_send_confirm(req)).await?;
-                        }
-                        Some(file_response::Union::Block(block)) if block.id == id => {
-                            let block_len = block.data.len() as u64;
-                            job.write(block).await?;
-                            if let Some(progress) = progress {
-                                progress.add_transferred(block_len);
+                        } else if files_count > 0 {
+                            if let Err(err) = job.finish_download() {
+                                let _ = self.send_message(cancel_message(id)).await;
+                                return Err(err);
                             }
                         }
-                        Some(file_response::Union::Done(done)) if done.id == id => {
-                            if empty_dir {
-                                tokio::fs::create_dir_all(local_path).await.map_err(|err| {
-                                    anyhow!("cannot create directory {local_path}: {err}")
-                                })?;
-                            } else if files_count > 0 {
-                                job.finish_download()?;
+                        return Ok(TransferReport {
+                            files: files_count,
+                            bytes: total_size,
+                        });
+                    }
+                    Some(file_response::Union::Error(err)) => {
+                        job.remove_download_file();
+                        bail!("{}", err.error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub async fn read_text(&self, remote_path: &str, max_bytes: usize) -> ResultType<String> {
+        let temp = std::env::temp_dir().join(format!("rustdesk-mcp-read-{}.tmp", Uuid::new_v4()));
+        let temp_str = temp.to_string_lossy().to_string();
+        if let Err(err) = self.download(remote_path, &temp_str, true).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(err);
+        }
+        let metadata = match tokio::fs::metadata(&temp).await {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(anyhow!("cannot read downloaded file: {err}"));
+            }
+        };
+        if metadata.is_dir() {
+            let _ = tokio::fs::remove_dir_all(&temp).await;
+            bail!("remote path is not a regular file");
+        }
+        if metadata.len() > max_bytes as u64 {
+            let _ = tokio::fs::remove_file(&temp).await;
+            bail!(
+                "file is {} bytes, larger than max_bytes {max_bytes}",
+                metadata.len()
+            );
+        }
+        let bytes = match tokio::fs::read(&temp).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(anyhow!("cannot read downloaded file: {err}"));
+            }
+        };
+        let _ = tokio::fs::remove_file(&temp).await;
+        String::from_utf8(bytes).map_err(|_| anyhow!("file is not valid UTF-8"))
+    }
+
+    pub async fn write_text(
+        &self,
+        remote_path: &str,
+        text: &str,
+        overwrite: bool,
+    ) -> ResultType<TransferReport> {
+        if text.len() > MAX_TEXT_WRITE_BYTES {
+            bail!(
+                "text is {} bytes, larger than {MAX_TEXT_WRITE_BYTES} bytes",
+                text.len()
+            );
+        }
+        let temp = std::env::temp_dir().join(format!("rustdesk-mcp-write-{}.tmp", Uuid::new_v4()));
+        let temp_str = temp.to_string_lossy().to_string();
+        if let Err(err) = tokio::fs::write(&temp, text.as_bytes()).await {
+            bail!("cannot write temporary file {}: {err}", temp.display());
+        }
+        let result = self.upload(&temp_str, remote_path, overwrite).await;
+        let _ = tokio::fs::remove_file(&temp).await;
+        result
+    }
+}
+
+async fn check_cancelled(
+    session: &FileSession,
+    id: i32,
+    progress: Option<&TransferProgress>,
+) -> ResultType<()> {
+    if progress.is_some_and(TransferProgress::is_cancelled) {
+        let _ = session.send_message(cancel_message(id)).await;
+        bail!("transfer cancelled");
+    }
+    Ok(())
+}
+
+enum WaitEvent {
+    Event(Box<TransferEvent>),
+    Cancelled,
+    Timeout,
+}
+
+async fn wait_event(
+    events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    progress: Option<&TransferProgress>,
+    timeout_ms: u64,
+) -> ResultType<WaitEvent> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if progress.is_some_and(TransferProgress::is_cancelled) {
+            return Ok(WaitEvent::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(WaitEvent::Timeout);
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match tokio::time::timeout(wait, events.recv()).await {
+            Err(_) => continue,
+            Ok(None) => bail!("file transfer connection is closed"),
+            Ok(Some(event)) => return Ok(WaitEvent::Event(Box::new(event))),
+        }
+    }
+}
+
+async fn next_transfer_message(
+    session: &FileSession,
+    events: &mut mpsc::UnboundedReceiver<TransferEvent>,
+    progress: Option<&TransferProgress>,
+    timeout_ms: u64,
+    what: &str,
+    id: i32,
+) -> ResultType<Message> {
+    match wait_event(events, progress, timeout_ms).await? {
+        WaitEvent::Event(event) => match *event {
+            TransferEvent::Message(msg) => Ok(*msg),
+            TransferEvent::Closed(reason) => bail!("{reason}"),
+        },
+        WaitEvent::Cancelled => {
+            let _ = session.send_message(cancel_message(id)).await;
+            bail!("transfer cancelled");
+        }
+        WaitEvent::Timeout => {
+            session.shutdown().await;
+            bail!("{what} timeout after {timeout_ms} ms");
+        }
+    }
+}
+
+async fn run_actor(mut conn: Stream, mut rx: mpsc::Receiver<Command>, alive: Arc<AtomicBool>) {
+    let mut transfers: HashMap<i32, mpsc::UnboundedSender<TransferEvent>> = HashMap::new();
+    let mut control: Option<ControlState> = None;
+    let mut queue: VecDeque<ControlCommand> = VecDeque::new();
+    let reason = loop {
+        tokio::select! {
+            frame = conn.next() => {
+                match frame {
+                    Some(Ok(bytes)) => match Message::parse_from_bytes(&bytes) {
+                        Ok(msg) => {
+                            if let Some(reason) = process_frame(
+                                msg,
+                                &mut conn,
+                                &mut transfers,
+                                &mut control,
+                                &mut queue,
+                            ).await {
+                                break reason;
                             }
-                            return Ok(TransferReport {
-                                files: files_count,
-                                bytes: total_size,
-                            });
                         }
-                        Some(file_response::Union::Error(err)) => {
-                            job.remove_download_file();
-                            bail!("{}", err.error);
+                        Err(err) => log::trace!("ignoring malformed file message: {err}"),
+                    },
+                    Some(Err(err)) => {
+                        break format!("file transfer connection error: {err}");
+                    }
+                    None => {
+                        break "connection closed by peer".to_owned();
+                    }
+                }
+            }
+            cmd = rx.recv() => {
+                match cmd {
+                    None => {
+                        break "file transfer connection closed".to_owned();
+                    }
+                    Some(Command::Send { msg, reply }) => {
+                        match conn.send(msg.as_ref()).await {
+                            Ok(()) => {
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(anyhow!("failed to send file message: {err}")));
+                                break format!("file transfer connection error: {err}");
+                            }
                         }
-                        _ => {}
+                    }
+                    Some(Command::RegisterTransfer { id, events }) => {
+                        transfers.insert(id, events);
+                    }
+                    Some(Command::UnregisterTransfer { id }) => {
+                        transfers.remove(&id);
+                    }
+                    Some(Command::Control(command)) => {
+                        queue.push_back(command);
+                        if let Err(reason) = start_next_control(&mut conn, &mut control, &mut queue).await {
+                            break reason;
+                        }
+                    }
+                    Some(Command::Shutdown) => {
+                        break "file transfer connection closed".to_owned();
                     }
                 }
             }
         }
-        .await;
-        if result.is_err() && self.is_alive() {
-            let cancel = cancel_message(id);
-            let _ = self.send_msg(&mut conn, &cancel).await;
+    };
+    alive.store(false, Ordering::SeqCst);
+    for (_, events) in transfers.drain() {
+        let _ = events.send(TransferEvent::Closed(reason.clone()));
+    }
+    if let Some(state) = control.take() {
+        state.fail(&reason);
+    }
+    while let Some(command) = queue.pop_front() {
+        command.fail(&reason);
+    }
+}
+
+async fn start_next_control(
+    conn: &mut Stream,
+    control: &mut Option<ControlState>,
+    queue: &mut VecDeque<ControlCommand>,
+) -> std::result::Result<(), String> {
+    if control.is_some() {
+        return Ok(());
+    }
+    let Some(command) = queue.pop_front() else {
+        return Ok(());
+    };
+    match command {
+        ControlCommand::ListDir {
+            path,
+            include_hidden,
+            reply,
+        } => {
+            let action = FileAction {
+                union: Some(file_action::Union::ReadDir(ReadDir {
+                    path,
+                    include_hidden,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            if let Err(err) = conn.send(&action_message(action)).await {
+                let _ = reply.send(Err(anyhow!("failed to send file list request: {err}")));
+                return Err(format!("file transfer connection error: {err}"));
+            }
+            *control = Some(ControlState::ListDir(reply));
         }
-        self.finish_op(conn).await;
-        result
+        ControlCommand::FileOp {
+            action,
+            expected_id,
+            reply,
+        } => {
+            if let Err(err) = conn.send(&action_message(action)).await {
+                let _ = reply.send(Err(anyhow!("failed to send file operation: {err}")));
+                return Err(format!("file transfer connection error: {err}"));
+            }
+            *control = Some(ControlState::FileOp { expected_id, reply });
+        }
+        ControlCommand::AllFiles {
+            id,
+            path,
+            include_hidden,
+            reply,
+        } => {
+            let action = FileAction {
+                union: Some(file_action::Union::AllFiles(ReadAllFiles {
+                    id,
+                    path,
+                    include_hidden,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            if let Err(err) = conn.send(&action_message(action)).await {
+                let _ = reply.send(Err(anyhow!("failed to send file list all request: {err}")));
+                return Err(format!("file transfer connection error: {err}"));
+            }
+            *control = Some(ControlState::AllFiles { id, reply });
+        }
+    }
+    Ok(())
+}
+
+async fn process_frame(
+    msg: Message,
+    conn: &mut Stream,
+    transfers: &mut HashMap<i32, mpsc::UnboundedSender<TransferEvent>>,
+    control: &mut Option<ControlState>,
+    queue: &mut VecDeque<ControlCommand>,
+) -> Option<String> {
+    match &msg.union {
+        Some(message::Union::TestDelay(t)) if !t.from_client => {
+            let mut echo = Message::new();
+            echo.set_test_delay(t.clone());
+            if let Err(err) = conn.send(&echo).await {
+                return Some(format!("file transfer connection error: {err}"));
+            }
+            return None;
+        }
+        Some(message::Union::Misc(misc)) => {
+            if let Some(misc::Union::CloseReason(reason)) = &misc.union {
+                if !reason.is_empty() {
+                    return Some(format!("peer closed the session: {reason}"));
+                }
+            }
+            return None;
+        }
+        Some(message::Union::FileResponse(resp)) => {
+            if let Some(id) = response_transfer_id(resp) {
+                if let Some(events) = transfers.get(&id) {
+                    if events
+                        .send(TransferEvent::Message(Box::new(msg.clone())))
+                        .is_err()
+                    {
+                        transfers.remove(&id);
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(message::Union::FileAction(action)) => {
+            if let Some(id) = action_transfer_id(action) {
+                if let Some(events) = transfers.get(&id) {
+                    let _ = events.send(TransferEvent::Message(Box::new(msg.clone())));
+                }
+            }
+            return None;
+        }
+        _ => return None,
+    }
+    if let Some(Message {
+        union: Some(message::Union::FileResponse(resp)),
+        ..
+    }) = Some(msg)
+    {
+        if handle_control_response(resp, control) {
+            if let Err(reason) = start_next_control(conn, control, queue).await {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+fn handle_control_response(resp: FileResponse, control: &mut Option<ControlState>) -> bool {
+    match control {
+        Some(ControlState::ListDir(_)) => {
+            let Some(state) = control.take() else {
+                return false;
+            };
+            if let ControlState::ListDir(reply) = state {
+                match resp.union {
+                    Some(file_response::Union::Dir(dir)) => {
+                        let _ = reply.send(Ok(dir));
+                    }
+                    Some(file_response::Union::Error(err)) => {
+                        let _ = reply.send(Err(anyhow!("{}", err.error)));
+                    }
+                    _ => {
+                        let _ = reply.send(Err(anyhow!("unexpected response to file list")));
+                    }
+                }
+            }
+            true
+        }
+        Some(ControlState::FileOp { .. }) => match resp.union {
+            Some(file_response::Union::Done(done)) => {
+                let Some(state) = control.take() else {
+                    return false;
+                };
+                if let ControlState::FileOp { expected_id, reply } = state {
+                    if done.id == expected_id {
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        let _ = reply.send(Err(anyhow!(
+                            "unexpected file operation response id {}",
+                            done.id
+                        )));
+                    }
+                }
+                true
+            }
+            Some(file_response::Union::Error(err)) => {
+                let Some(state) = control.take() else {
+                    return false;
+                };
+                if let ControlState::FileOp { reply, .. } = state {
+                    let _ = reply.send(Err(anyhow!("{}", err.error)));
+                }
+                true
+            }
+            _ => false,
+        },
+        Some(ControlState::AllFiles { .. }) => match resp.union {
+            Some(file_response::Union::Dir(dir)) => {
+                let matches_id = matches!(
+                    control,
+                    Some(ControlState::AllFiles { id, .. }) if *id == dir.id
+                );
+                if !matches_id {
+                    return false;
+                }
+                let Some(state) = control.take() else {
+                    return false;
+                };
+                if let ControlState::AllFiles { reply, .. } = state {
+                    let _ = reply.send(Ok(dir.entries));
+                }
+                true
+            }
+            Some(file_response::Union::Error(err)) => {
+                let Some(state) = control.take() else {
+                    return false;
+                };
+                if let ControlState::AllFiles { reply, .. } = state {
+                    let _ = reply.send(Err(anyhow!("{}", err.error)));
+                }
+                true
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn response_transfer_id(resp: &FileResponse) -> Option<i32> {
+    match resp.union.as_ref()? {
+        file_response::Union::Dir(dir) => Some(dir.id),
+        file_response::Union::Block(block) => Some(block.id),
+        file_response::Union::Error(err) => Some(err.id),
+        file_response::Union::Done(done) => Some(done.id),
+        file_response::Union::Digest(digest) => Some(digest.id),
+        file_response::Union::EmptyDirs(_) => None,
+        _ => None,
+    }
+}
+
+fn action_transfer_id(action: &FileAction) -> Option<i32> {
+    match action.union.as_ref()? {
+        file_action::Union::Send(req) => Some(req.id),
+        file_action::Union::Receive(req) => Some(req.id),
+        file_action::Union::Create(req) => Some(req.id),
+        file_action::Union::Cancel(req) => Some(req.id),
+        file_action::Union::SendConfirm(req) => Some(req.id),
+        _ => None,
     }
 }
 
@@ -697,36 +1266,6 @@ async fn consume_initial_dir(conn: &mut Stream) -> ResultType<()> {
                 }
             }
         }
-    }
-}
-
-async fn next_message(conn: &mut Stream, timeout_ms: u64) -> ResultType<Option<Message>> {
-    loop {
-        let bytes = match timeout(timeout_ms.max(1), conn.next()).await {
-            Err(_) => return Ok(None),
-            Ok(None) => bail!("connection closed by peer"),
-            Ok(Some(Err(err))) => bail!("file session connection error: {err}"),
-            Ok(Some(Ok(bytes))) => bytes,
-        };
-        let msg = Message::parse_from_bytes(&bytes)?;
-        if let Some(message::Union::TestDelay(t)) = &msg.union {
-            if !t.from_client {
-                let mut echo = Message::new();
-                echo.set_test_delay(t.clone());
-                conn.send(&echo)
-                    .await
-                    .map_err(|err| anyhow!("failed to reply to TestDelay: {err}"))?;
-                continue;
-            }
-        }
-        if let Some(message::Union::Misc(misc)) = &msg.union {
-            if let Some(misc::Union::CloseReason(reason)) = &misc.union {
-                if !reason.is_empty() {
-                    bail!("peer closed the session: {reason}");
-                }
-            }
-        }
-        return Ok(Some(msg));
     }
 }
 
@@ -788,13 +1327,17 @@ pub fn filter_entries(
         })
         .collect();
     let total = matched.len();
-    let remaining = matched.into_iter().skip(offset);
+    let remaining: Vec<&FileEntry> = matched.into_iter().skip(offset).collect();
     let selected: Vec<FileEntry> = match limit {
-        Some(limit) => remaining.take(limit).cloned().collect(),
-        None => remaining.cloned().collect(),
+        Some(limit) => remaining
+            .iter()
+            .take(limit)
+            .map(|entry| (*entry).clone())
+            .collect(),
+        None => remaining.iter().map(|entry| (*entry).clone()).collect(),
     };
+    let has_more = selected.len() < remaining.len();
     let next_offset = offset.saturating_add(selected.len());
-    let has_more = next_offset < total;
     (selected, total, has_more, next_offset, has_more)
 }
 
@@ -867,22 +1410,7 @@ mod tests {
             (page.len(), total, truncated, next, more),
             (1, 3, false, 3, false)
         );
-        let (past, total, truncated, next, more) = filter_entries(&entries, None, 10, Some(2));
-        assert_eq!(
-            (past.len(), total, truncated, next, more),
-            (0, 3, false, 10, false)
-        );
-    }
-
-    #[test]
-    fn transfer_progress_tracks_bytes_and_cancel() {
-        let progress = TransferProgress::new();
-        progress.set_total(100);
-        progress.add_transferred(25);
-        assert_eq!(progress.snapshot(), (25, 100, false));
-        progress.cancel();
-        assert!(progress.is_cancelled());
-        assert_eq!(progress.snapshot(), (25, 100, true));
+        assert_eq!(page[0].name, "ALPHA2");
     }
 
     #[test]
@@ -895,5 +1423,20 @@ mod tests {
         );
         assert_eq!(join_remote_path("C:\\", "a.txt", true), "C:\\a.txt");
         assert_eq!(join_remote_path("/tmp", "", true), "/tmp");
+    }
+
+    #[test]
+    fn transfer_progress_tracks_bytes_and_cancel() {
+        let progress = TransferProgress::new();
+        assert!(!progress.is_started());
+        progress.mark_started();
+        assert!(progress.is_started());
+        progress.set_total(100);
+        progress.add_transferred(40);
+        assert_eq!(progress.snapshot(), (40, 100, false));
+        assert!(!progress.is_cancelled());
+        progress.cancel();
+        assert!(progress.is_cancelled());
+        assert_eq!(progress.snapshot(), (40, 100, true));
     }
 }

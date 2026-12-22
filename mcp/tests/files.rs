@@ -2,8 +2,8 @@ mod common;
 
 use base::message_proto::{
     file_action, file_response, file_transfer_send_confirm_request, message, FileAction,
-    FileDirectory, FileEntry, FileResponse, FileTransferDigest, FileTransferSendConfirmRequest,
-    FileType, Message,
+    FileDirectory, FileEntry, FileResponse, FileTransferBlock, FileTransferDigest,
+    FileTransferDone, FileTransferSendConfirmRequest, FileType, Message,
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
@@ -12,7 +12,10 @@ use hbb_common::{
     protobuf::Message as _,
     Stream,
 };
-use rustdesk_mcp::{files::FileSession, session::SessionConfig};
+use rustdesk_mcp::{
+    files::{FileSession, TransferProgress},
+    session::SessionConfig,
+};
 
 fn config() -> SessionConfig {
     SessionConfig {
@@ -494,4 +497,368 @@ async fn download_single_file_writes_local_file() {
     assert_eq!(report.bytes, content.len() as u64);
     assert_eq!(std::fs::read(&local_path).unwrap(), content);
     let _ = std::fs::remove_file(&local_path);
+}
+
+#[tokio::test]
+async fn list_dir_works_while_download_is_pending() {
+    let content = b"concurrent".to_vec();
+    let stub_content = content.clone();
+    let stub = common::spawn_file_stub(move |mut conn, received| async move {
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected send");
+        };
+        let Some(file_action::Union::Send(send)) = action.union else {
+            bail!("expected send");
+        };
+        let id = send.id;
+
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected read_dir");
+        };
+        let Some(file_action::Union::ReadDir(read_dir)) = action.union else {
+            bail!("expected read_dir");
+        };
+        assert_eq!(read_dir.path, "/dir");
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Dir(FileDirectory {
+                id: 0,
+                path: "/dir".to_owned(),
+                entries: vec![entry("a.txt", FileType::File)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Dir(FileDirectory {
+                id,
+                path: "/remote.txt".to_owned(),
+                entries: vec![FileEntry {
+                    name: String::new(),
+                    entry_type: FileType::File.into(),
+                    size: stub_content.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Digest(FileTransferDigest {
+                id,
+                file_num: 0,
+                file_size: stub_content.len() as u64,
+                is_upload: false,
+                is_resume: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected send_confirm");
+        };
+        assert!(matches!(
+            action.union,
+            Some(file_action::Union::SendConfirm(req))
+                if req.id == id
+                    && matches!(
+                        req.union,
+                        Some(file_transfer_send_confirm_request::Union::OffsetBlk(0))
+                    )
+        ));
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Block(FileTransferBlock {
+                id,
+                file_num: 0,
+                data: stub_content.clone().into(),
+                compressed: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Done(FileTransferDone {
+                id,
+                file_num: 0,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        Ok(())
+    })
+    .await;
+    let session = std::sync::Arc::new(attach(&stub).await.unwrap());
+    let dl_session = session.clone();
+    let local_path = std::env::temp_dir().join(format!(
+        "rustdesk-mcp-concurrent-{}-{}.tmp",
+        std::process::id(),
+        hbb_common::uuid::Uuid::new_v4()
+    ));
+    let local_string = local_path.to_string_lossy().to_string();
+    let download_task = tokio::spawn(async move {
+        dl_session
+            .download("/remote.txt", &local_string, true)
+            .await
+    });
+    assert!(common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::FileAction(action))
+                if matches!(action.union, Some(file_action::Union::Send(_)))
+        )
+    })
+    .await
+    .is_some());
+    let dir = session.list_dir("/dir", false).await.unwrap();
+    assert_eq!(dir.path, "/dir");
+    assert_eq!(dir.entries.len(), 1);
+    assert_eq!(dir.entries[0].name, "a.txt");
+    let report = download_task.await.unwrap().unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(std::fs::read(&local_path).unwrap(), content);
+    let _ = std::fs::remove_file(&local_path);
+}
+
+#[tokio::test]
+async fn cancel_keeps_file_connection_alive() {
+    let stub = common::spawn_file_stub(|mut conn, received| async move {
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected send");
+        };
+        let Some(file_action::Union::Send(send)) = action.union else {
+            bail!("expected send");
+        };
+        let id = send.id;
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected cancel");
+        };
+        match action.union {
+            Some(file_action::Union::Cancel(cancel)) => assert_eq!(cancel.id, id),
+            _ => bail!("expected cancel"),
+        }
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected read_dir");
+        };
+        assert!(matches!(
+            action.union,
+            Some(file_action::Union::ReadDir(read_dir)) if read_dir.path == "/dir"
+        ));
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Dir(FileDirectory {
+                id: 0,
+                path: "/dir".to_owned(),
+                entries: vec![entry("still-here.txt", FileType::File)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        Ok(())
+    })
+    .await;
+    let session = std::sync::Arc::new(attach(&stub).await.unwrap());
+    let progress = std::sync::Arc::new(TransferProgress::new());
+    let dl_session = session.clone();
+    let task_progress = progress.clone();
+    let local_path = std::env::temp_dir().join(format!(
+        "rustdesk-mcp-cancel-{}-{}.tmp",
+        std::process::id(),
+        hbb_common::uuid::Uuid::new_v4()
+    ));
+    let local_string = local_path.to_string_lossy().to_string();
+    let download_task = tokio::spawn(async move {
+        dl_session
+            .download_with_progress("/remote.txt", &local_string, true, Some(&task_progress))
+            .await
+    });
+    assert!(common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::FileAction(action))
+                if matches!(action.union, Some(file_action::Union::Send(_)))
+        )
+    })
+    .await
+    .is_some());
+    progress.cancel();
+    let err = download_task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("transfer cancelled"));
+    assert!(session.is_alive());
+    let dir = session.list_dir("/dir", false).await.unwrap();
+    assert_eq!(dir.entries[0].name, "still-here.txt");
+}
+
+#[tokio::test]
+async fn read_text_downloads_and_decodes_utf8() {
+    let text = "remote text\n你好".as_bytes().to_vec();
+    let stub_text = text.clone();
+    let stub = common::spawn_file_stub(move |mut conn, received| async move {
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected send");
+        };
+        let Some(file_action::Union::Send(send)) = action.union else {
+            bail!("expected send");
+        };
+        assert_eq!(send.path, "/remote.txt");
+        let id = send.id;
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Dir(FileDirectory {
+                id,
+                path: "/remote.txt".to_owned(),
+                entries: vec![FileEntry {
+                    name: String::new(),
+                    entry_type: FileType::File.into(),
+                    size: stub_text.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Digest(FileTransferDigest {
+                id,
+                file_num: 0,
+                file_size: stub_text.len() as u64,
+                is_upload: false,
+                is_resume: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        assert!(matches!(
+            &msg.union,
+            Some(message::Union::FileAction(action))
+                if matches!(
+                    &action.union,
+                    Some(file_action::Union::SendConfirm(req))
+                        if req.id == id
+                            && matches!(
+                                req.union,
+                                Some(file_transfer_send_confirm_request::Union::OffsetBlk(0))
+                            )
+                )
+        ));
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Block(FileTransferBlock {
+                id,
+                file_num: 0,
+                data: stub_text.clone().into(),
+                compressed: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        conn.send(&response(FileResponse {
+            union: Some(file_response::Union::Done(FileTransferDone {
+                id,
+                file_num: 0,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
+        .await?;
+        Ok(())
+    })
+    .await;
+    let session = attach(&stub).await.unwrap();
+    let got = session.read_text("/remote.txt", 1024).await.unwrap();
+    assert_eq!(got, String::from_utf8(text).unwrap());
+}
+
+#[tokio::test]
+async fn write_text_uploads_utf8() {
+    let text = "hello 你好".to_owned();
+    let expected = text.as_bytes().to_vec();
+    let stub_expected = expected.clone();
+    let stub = common::spawn_file_stub(move |mut conn, received| async move {
+        let msg = read_msg(&mut conn).await?;
+        common::record(&received, &msg);
+        let Some(message::Union::FileAction(action)) = msg.union else {
+            bail!("expected receive");
+        };
+        let Some(file_action::Union::Receive(receive)) = action.union else {
+            bail!("expected receive");
+        };
+        assert_eq!(receive.path, "/remote.txt");
+        assert_eq!(receive.total_size, stub_expected.len() as u64);
+        let id = receive.id;
+        let mut data = Vec::new();
+        loop {
+            let msg = read_msg(&mut conn).await?;
+            common::record(&received, &msg);
+            if let Some(message::Union::FileResponse(resp)) = msg.union {
+                match resp.union {
+                    Some(file_response::Union::Digest(digest)) => {
+                        assert_eq!(digest.id, id);
+                        assert_eq!(digest.file_size, stub_expected.len() as u64);
+                        let req = FileTransferSendConfirmRequest {
+                            id,
+                            file_num: 0,
+                            union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(0)),
+                            ..Default::default()
+                        };
+                        conn.send(&action_message(FileAction {
+                            union: Some(file_action::Union::SendConfirm(req)),
+                            ..Default::default()
+                        }))
+                        .await?;
+                    }
+                    Some(file_response::Union::Block(block)) => {
+                        assert_eq!(block.id, id);
+                        if block.compressed {
+                            data.extend_from_slice(&decompress(&block.data));
+                        } else {
+                            data.extend_from_slice(&block.data);
+                        }
+                    }
+                    Some(file_response::Union::Done(done_resp)) => {
+                        assert_eq!(done_resp.id, id);
+                        conn.send(&response(FileResponse {
+                            union: Some(file_response::Union::Done(done_resp)),
+                            ..Default::default()
+                        }))
+                        .await?;
+                        break;
+                    }
+                    Some(file_response::Union::Error(err)) => bail!("{}", err.error),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(data, stub_expected);
+        Ok(())
+    })
+    .await;
+    let session = attach(&stub).await.unwrap();
+    let report = session
+        .write_text("/remote.txt", &text, true)
+        .await
+        .unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.bytes, expected.len() as u64);
 }

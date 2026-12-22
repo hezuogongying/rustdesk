@@ -13,7 +13,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::{
     files::{self, FileSession, TransferProgress},
@@ -29,6 +29,7 @@ pub struct McpServer {
     last_config: Mutex<Option<SessionConfig>>,
     file_session: Mutex<Option<Arc<FileSession>>>,
     transfers: Mutex<HashMap<String, Arc<TransferEntry>>>,
+    transfer_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -258,6 +259,39 @@ pub struct FileListArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransferWaitArgs {
+    #[schemars(description = "transfer id returned by file_upload or file_download")]
+    pub transfer_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "maximum time to wait in milliseconds; defaults to 30000, max 300000"
+    )]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileTextReadArgs {
+    #[schemars(description = "absolute path of the UTF-8 text file on the remote peer")]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(description = "maximum file size in bytes; defaults to 1048576, max 4194304")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileTextWriteArgs {
+    #[schemars(description = "absolute path of the text file on the remote peer")]
+    pub path: String,
+    #[schemars(description = "UTF-8 text to write (max 1 MiB)")]
+    pub text: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing remote file; defaults to true. If false, an existing target fails without changing it"
+    )]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TransferIdArgs {
     #[serde(default)]
     #[schemars(
@@ -282,6 +316,7 @@ struct TransferEntry {
     overwrite: bool,
     progress: TransferProgress,
     outcome: std::sync::Mutex<TransferOutcome>,
+    cancel_notify: Notify,
     started_at: Instant,
 }
 
@@ -301,6 +336,7 @@ impl TransferEntry {
             overwrite,
             progress: TransferProgress::new(),
             outcome: std::sync::Mutex::new(TransferOutcome::Running),
+            cancel_notify: Notify::new(),
             started_at: Instant::now(),
         }
     }
@@ -322,6 +358,7 @@ impl TransferEntry {
             return false;
         }
         self.progress.cancel();
+        self.cancel_notify.notify_one();
         true
     }
 
@@ -345,7 +382,13 @@ impl TransferEntry {
         };
         let outcome = self.outcome();
         let status = match &outcome {
-            TransferOutcome::Running => "running",
+            TransferOutcome::Running => {
+                if self.progress.is_started() {
+                    "running"
+                } else {
+                    "queued"
+                }
+            }
             TransferOutcome::Done { .. } => "done",
             TransferOutcome::Failed(_) => "failed",
             TransferOutcome::Cancelled => "cancelled",
@@ -526,6 +569,7 @@ impl McpServer {
             last_config: Mutex::new(None),
             file_session: Mutex::new(None),
             transfers: Mutex::new(HashMap::new()),
+            transfer_semaphore: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -587,9 +631,49 @@ impl McpServer {
             overwrite,
         ));
         let state = entry.to_json();
-        self.transfers.lock().await.insert(id, entry.clone());
+        {
+            let mut transfers = self.transfers.lock().await;
+            const MAX_TRANSFER_HISTORY: usize = 100;
+            if transfers.len() >= MAX_TRANSFER_HISTORY {
+                let mut finished: Vec<(Instant, String)> = transfers
+                    .iter()
+                    .filter(|(_, entry)| !matches!(entry.outcome(), TransferOutcome::Running))
+                    .map(|(id, entry)| (entry.started_at, id.clone()))
+                    .collect();
+                finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, finished_id) in finished {
+                    if transfers.len() < MAX_TRANSFER_HISTORY {
+                        break;
+                    }
+                    transfers.remove(&finished_id);
+                }
+            }
+            transfers.insert(id, entry.clone());
+        }
         let task_entry = entry;
+        let semaphore = self.transfer_semaphore.clone();
         tokio::spawn(async move {
+            let permit = tokio::select! {
+                permit = semaphore.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        task_entry.set_outcome(TransferOutcome::Failed(
+                            "transfer queue is closed".to_owned(),
+                        ));
+                        return;
+                    }
+                },
+                _ = task_entry.cancel_notify.notified() => {
+                    task_entry.set_outcome(TransferOutcome::Cancelled);
+                    return;
+                }
+            };
+            if task_entry.progress.is_cancelled() {
+                drop(permit);
+                task_entry.set_outcome(TransferOutcome::Cancelled);
+                return;
+            }
+            task_entry.progress.mark_started();
             let result = if direction == "upload" {
                 session
                     .upload_with_progress(
@@ -609,6 +693,7 @@ impl McpServer {
                     )
                     .await
             };
+            drop(permit);
             let outcome = match result {
                 Ok(report) => {
                     if task_entry.progress.is_cancelled() {
@@ -1279,6 +1364,107 @@ impl McpServer {
     }
 
     #[tool(
+        name = "file_transfer_wait",
+        description = "Wait for a file transfer to finish or until timeout_ms elapses (default 30000, max 300000). Returns the current transfer state and timed_out."
+    )]
+    async fn file_transfer_wait(
+        &self,
+        Parameters(args): Parameters<TransferWaitArgs>,
+    ) -> CallToolResult {
+        let timeout_ms = args.timeout_ms.unwrap_or(30_000).min(300_000);
+        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let entry = {
+                let transfers = self.transfers.lock().await;
+                match transfers.get(&args.transfer_id) {
+                    Some(entry) => entry.clone(),
+                    None => return tool_error(format!("transfer not found: {}", args.transfer_id)),
+                }
+            };
+            let running = matches!(entry.outcome(), TransferOutcome::Running);
+            let now = Instant::now();
+            if !running || now >= deadline {
+                let mut state = entry.to_json();
+                state["timed_out"] = json!(!running);
+                return CallToolResult::success(vec![ContentBlock::text(state.to_string())]);
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(100));
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    #[tool(
+        name = "file_read_text",
+        description = "Read a small UTF-8 text file from the remote peer (default max_bytes 1048576, max 4194304) and return its text."
+    )]
+    async fn file_read_text(
+        &self,
+        Parameters(args): Parameters<FileTextReadArgs>,
+    ) -> CallToolResult {
+        let max_bytes = args.max_bytes.unwrap_or(1_048_576);
+        if max_bytes == 0 || max_bytes > 4_194_304 {
+            return tool_error("max_bytes must be between 1 and 4194304");
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let _permit = match self.transfer_semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return tool_error("transfer queue is closed"),
+        };
+        match session.read_text(&args.path, max_bytes).await {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(
+                json!({ "path": args.path, "bytes": text.len(), "text": text }).to_string(),
+            )]),
+            Err(err) => tool_error(err.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "file_write_text",
+        description = "Write UTF-8 text to a remote file (max 1 MiB). Does not overwrite an existing remote file unless overwrite is true; failed writes keep the original file."
+    )]
+    async fn file_write_text(
+        &self,
+        Parameters(args): Parameters<FileTextWriteArgs>,
+    ) -> CallToolResult {
+        if args.text.len() > files::MAX_TEXT_WRITE_BYTES {
+            return tool_error(format!(
+                "text is {} bytes, larger than {} bytes",
+                args.text.len(),
+                files::MAX_TEXT_WRITE_BYTES
+            ));
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let _permit = match self.transfer_semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return tool_error("transfer queue is closed"),
+        };
+        match session
+            .write_text(&args.path, &args.text, args.overwrite)
+            .await
+        {
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(
+                json!({
+                    "written": true,
+                    "path": args.path,
+                    "bytes": args.text.len(),
+                    "overwrite": args.overwrite,
+                    "files": report.files,
+                })
+                .to_string(),
+            )]),
+            Err(err) => tool_error(err.to_string()),
+        }
+    }
+
+    #[tool(
         name = "file_transfer_state",
         description = "Report progress, speed and status of a file transfer task, or list all tasks when transfer_id is omitted."
     )]
@@ -1386,11 +1572,14 @@ mod tests {
                 "file_download",
                 "file_list",
                 "file_mkdir",
+                "file_read_text",
                 "file_remove",
                 "file_rename",
                 "file_transfer_cancel",
                 "file_transfer_state",
+                "file_transfer_wait",
                 "file_upload",
+                "file_write_text",
                 "key_down",
                 "key_press",
                 "key_up",
@@ -1483,5 +1672,55 @@ mod tests {
             }))
             .await;
         assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_state_without_transfers_is_empty() {
+        let result = McpServer::new()
+            .file_transfer_state(Parameters(TransferIdArgs { transfer_id: None }))
+            .await;
+        let text = text_of(&result);
+        assert!(text.contains("\"count\":0"));
+        assert!(text.contains("\"transfers\":[]"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_cancel_without_transfers_is_empty() {
+        let result = McpServer::new()
+            .file_transfer_cancel(Parameters(TransferIdArgs { transfer_id: None }))
+            .await;
+        let text = text_of(&result);
+        assert!(text.contains("\"count\":0"));
+        assert!(text.contains("\"cancel_requested\":[]"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_wait_unknown_reports_not_found() {
+        let result = McpServer::new()
+            .file_transfer_wait(Parameters(TransferWaitArgs {
+                transfer_id: "missing".to_owned(),
+                timeout_ms: Some(100),
+            }))
+            .await;
+        assert!(text_of(&result).contains("transfer not found: missing"));
+    }
+
+    #[tokio::test]
+    async fn file_text_tools_without_session_report_not_connected() {
+        let read = McpServer::new()
+            .file_read_text(Parameters(FileTextReadArgs {
+                path: "/tmp/a".to_owned(),
+                max_bytes: None,
+            }))
+            .await;
+        assert!(text_of(&read).contains("not connected: call desktop_connect first"));
+        let write = McpServer::new()
+            .file_write_text(Parameters(FileTextWriteArgs {
+                path: "/tmp/a".to_owned(),
+                text: "hi".to_owned(),
+                overwrite: true,
+            }))
+            .await;
+        assert!(text_of(&write).contains("not connected: call desktop_connect first"));
     }
 }

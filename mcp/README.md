@@ -33,12 +33,15 @@ all logs go to stderr.
 | `desktop_screenshot` | Capture a display as PNG (returned as image content, optionally written to a file) |
 | `file_list` | List a remote directory, optionally filtering by `keyword` and paginating with `offset`/`limit` |
 | `file_mkdir` | Create a remote directory, including missing parents |
+| `file_read_text` | Read a small remote UTF-8 text file (max_bytes default 1 MiB, up to 4 MiB) |
 | `file_rename` | Rename a remote file or directory |
 | `file_remove` | Remove a remote file or directory (`recursive` for directories) |
 | `file_upload` | Start an asynchronous upload of a local file or directory to an exact remote path; returns a `transfer_id` |
+| `file_write_text` | Write UTF-8 text to a remote file (up to 1 MiB); failures do not overwrite the original |
 | `file_download` | Start an asynchronous download of a remote file or directory to an exact local path; returns a `transfer_id` |
 | `file_transfer_state` | Query one file transfer or all transfers (progress, speed, status) |
 | `file_transfer_cancel` | Cancel one running file transfer or all running transfers |
+| `file_transfer_wait` | Wait for a file transfer to finish or timeout (default 30s, max 300s) and return its state |
 | `mouse_move` | Move the pointer to a point |
 | `mouse_click` | Move, press and release a button |
 | `mouse_double_click` | Move and double-click |
@@ -71,27 +74,33 @@ to them; the per-call list does not stay held afterwards.
 The file tools reuse the credentials from `desktop_connect` and open a separate
 RustDesk file-transfer connection on first use, just like the official file
 manager. The peer must allow file transfer. `desktop_disconnect` closes both
-connections. Only one file operation runs at a time.
+connections. A background actor owns the file-transfer connection and
+multiplexes responses by job id, so directory and metadata calls work while
+transfers are running. Up to two transfers run concurrently; further transfers
+stay `queued` until a slot is free.
 
 `file_upload(local_path, remote_path)` and `file_download(remote_path,
 local_path)` use exact destination paths: a file source maps to a file path, a
 directory source maps to a directory path. Both start an asynchronous transfer
 and return a `transfer_id` immediately. Poll `file_transfer_state` (with or
-without a `transfer_id`) for `status`, transferred/total bytes, percent, speed,
-elapsed and remaining seconds; cancel with `file_transfer_cancel` (one id or
-all running transfers). `overwrite` defaults to true; with `overwrite: false`,
-an existing target fails before data is written.
+without a `transfer_id`) for `status` (`queued`, `running`, `done`, `failed`,
+`cancelled`), transferred/total bytes, percent, speed, elapsed and remaining
+seconds; wait with `file_transfer_wait(transfer_id, timeout_ms)` (default 30000
+ms, max 300000 ms); cancel with `file_transfer_cancel` (one id or all running
+transfers). Cancelling sends RustDesk's cancel action and keeps the file
+connection alive. `overwrite` defaults to true; with `overwrite: false`, an
+existing target fails before data is written. The transfer list keeps the 100
+most recent entries in memory and is lost when the server restarts.
 
 `file_list` supports `keyword` (case-insensitive substring), `offset` and
 `limit`, and returns entries with `name`, `type` (`file`, `dir`, `dir_link`,
 `drive`, `file_link`), `is_dir`, `size`, `modified_time` and `hidden`, plus
 `path`, `count`, `total`, `truncated`, `offset`, `next_offset` and `has_more`.
 
-Only one file operation runs on the file-transfer connection at a time; a
-second concurrent file call fails with `another file operation is in progress`.
-Cancelling a transfer marks the file connection unusable and the next file
-operation reconnects automatically. Transfer state is held in memory and is
-lost when the server restarts.
+`file_read_text` downloads a small UTF-8 file and returns its text (`max_bytes`
+defaults to 1 MiB, allowed up to 4 MiB); `file_write_text` uploads UTF-8 text up
+to 1 MiB through a temporary file, so a failed write does not replace the
+remote file.
 
 Recursive `file_remove` lists all files under the directory, removes the files
 one by one, then removes the remaining directories, because RustDesk's own
@@ -168,11 +177,12 @@ above is this machine's.
   parsed and dropped); this is inherent to how RustDesk serves screenshots.
 - The controlled peer must have `enable-keyboard` / `enable-clipboard` turned on.
 - File tools need `desktop_connect` first and require the peer to allow file
-  transfer. Transfers run in the background with `file_transfer_state` and
-  `file_transfer_cancel`, but only one file operation runs at a time (another
-  call fails with `another file operation is in progress`). Cancelling
-  invalidates the file connection; it reconnects on the next call. Transfers
-  are not resumed and transfer history is kept only in memory.
+  transfer. Up to two transfers run concurrently and further transfers stay
+  `queued`; `file_transfer_state`, `file_transfer_wait` and
+  `file_transfer_cancel` control them. Cancelling sends a cancel action and keeps
+  the connection alive; a timed-out or protocol-desynced connection reconnects on
+  the next call. Transfers are not resumed and transfer history is kept only in
+  memory (100 most recent entries).
 - Directory transfers recreate files but not empty subdirectories. Leftover
   `.download` / `.digest` files from an interrupted earlier transfer are not
   resumed or removed automatically.
