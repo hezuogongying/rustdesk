@@ -14,6 +14,7 @@ use hbb_common::{
     protobuf::Message as _,
     ResultType, Stream,
 };
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -25,7 +26,7 @@ const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const MAX_TIMEOUT_MS: u32 = 300_000;
 const NETWORK_GRACE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,

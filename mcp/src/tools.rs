@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use base::message_proto::{permission_info::Permission, ControlKey, DisplayInfo};
+use base::message_proto::{permission_info::Permission, ControlKey, DisplayInfo, PeerInfo};
 use hbb_common::{
     anyhow::bail,
     base64::{engine::general_purpose::STANDARD, Engine},
@@ -16,18 +16,20 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::{
+    command::CommandSession,
     files::{self, FileSession, TransferProgress},
     input,
     session::{Session, SessionConfig, SessionState},
 };
 
-const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text. File tools reuse the desktop_connect credentials to open a separate RustDesk file-transfer connection on demand; the peer must allow file transfer.";
+const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text. File tools reuse the desktop_connect credentials to open a separate RustDesk file-transfer connection on demand; the peer must allow file transfer. command_exec opens a separate RustDesk terminal connection on demand with the same credentials; the peer must allow remote terminal access and support remote command execution.";
 
 pub struct McpServer {
     tool_router: ToolRouter<Self>,
     session: Mutex<Option<Arc<Session>>>,
     last_config: Mutex<Option<SessionConfig>>,
     file_session: Mutex<Option<Arc<FileSession>>>,
+    command_session: Mutex<Option<Arc<CommandSession>>>,
     transfers: Mutex<HashMap<String, Arc<TransferEntry>>>,
     transfer_semaphore: Arc<Semaphore>,
 }
@@ -42,6 +44,25 @@ pub struct ScreenshotArgs {
         description = "absolute path to also write the PNG to; the image is always returned as content too"
     )]
     pub save_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CommandExecArgs {
+    #[schemars(
+        description = "shell command to run on the remote peer (cmd.exe /c on Windows, /bin/sh -c on Unix)"
+    )]
+    pub command: String,
+    #[schemars(description = "working directory for the command; optional")]
+    pub cwd: Option<String>,
+    #[schemars(description = "timeout in milliseconds; default 30000, maximum 300000")]
+    pub timeout_ms: Option<u32>,
+}
+
+fn peer_supports_command(peer_info: Option<&PeerInfo>) -> bool {
+    peer_info
+        .and_then(|info| info.features.as_ref())
+        .map(|features| features.command)
+        .unwrap_or(false)
 }
 
 fn tool_error(message: impl Into<String>) -> CallToolResult {
@@ -568,6 +589,7 @@ impl McpServer {
             session: Mutex::new(None),
             last_config: Mutex::new(None),
             file_session: Mutex::new(None),
+            command_session: Mutex::new(None),
             transfers: Mutex::new(HashMap::new()),
             transfer_semaphore: Arc::new(Semaphore::new(2)),
         }
@@ -608,6 +630,34 @@ impl McpServer {
             }
         };
         *self.file_session.lock().await = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn command_session(&self) -> Result<Arc<CommandSession>, CallToolResult> {
+        let session = self.session().await?;
+        if !peer_supports_command(session.state().peer_info.as_ref()) {
+            return Err(tool_error(
+                "peer does not support remote command execution; upgrade RustDesk on the peer",
+            ));
+        }
+        if let Some(existing) = self.command_session.lock().await.as_ref().cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+        }
+        let cfg = match self.last_config.lock().await.clone() {
+            Some(cfg) => cfg,
+            None => return Err(tool_error("not connected: call desktop_connect first")),
+        };
+        let session = match CommandSession::connect(cfg).await {
+            Ok(session) => Arc::new(session),
+            Err(err) => {
+                return Err(tool_error(format!(
+                    "command execution connection failed: {err}"
+                )))
+            }
+        };
+        *self.command_session.lock().await = Some(session.clone());
         Ok(session)
     }
 
@@ -770,6 +820,7 @@ impl McpServer {
         let value = state_json(&session.state());
         *self.last_config.lock().await = Some(cfg);
         *self.file_session.lock().await = None;
+        *self.command_session.lock().await = None;
         *self.session.lock().await = Some(Arc::new(session));
         CallToolResult::success(vec![ContentBlock::text(value.to_string())])
     }
@@ -789,6 +840,7 @@ impl McpServer {
         }
         self.transfers.lock().await.clear();
         drop(self.file_session.lock().await.take());
+        drop(self.command_session.lock().await.take());
         let session = self.session.lock().await.take();
         let Some(session) = session else {
             return tool_error("not connected");
@@ -1539,6 +1591,28 @@ impl McpServer {
             }
         }
     }
+
+    #[tool(
+        name = "command_exec",
+        description = "Execute a one-shot shell command on the remote peer and return its exit code, stdout and stderr."
+    )]
+    async fn command_exec(&self, Parameters(args): Parameters<CommandExecArgs>) -> CallToolResult {
+        let session = match self.command_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let output = match session
+            .execute(&args.command, args.cwd.as_deref(), args.timeout_ms)
+            .await
+        {
+            Ok(output) => output,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        match serde_json::to_string(&output) {
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(err) => tool_error(format!("failed to serialize command output: {err}")),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1565,6 +1639,7 @@ mod tests {
             vec![
                 "clipboard_get",
                 "clipboard_set",
+                "command_exec",
                 "desktop_connect",
                 "desktop_disconnect",
                 "desktop_screenshot",
@@ -1607,6 +1682,44 @@ mod tests {
             ContentBlock::Text(text) => text.text.clone(),
             other => panic!("expected text content, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn command_exec_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .command_exec(Parameters(CommandExecArgs {
+                command: "echo hi".to_owned(),
+                cwd: None,
+                timeout_ms: None,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[test]
+    fn peer_supports_command_requires_feature_flag() {
+        use base::message_proto::{Features, PeerInfo};
+        assert!(!peer_supports_command(None));
+        let no_features = PeerInfo::default();
+        assert!(!peer_supports_command(Some(&no_features)));
+        let unsupported = PeerInfo {
+            features: Some(Features {
+                command: false,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        assert!(!peer_supports_command(Some(&unsupported)));
+        let supported = PeerInfo {
+            features: Some(Features {
+                command: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        assert!(peer_supports_command(Some(&supported)));
     }
 
     #[tokio::test]

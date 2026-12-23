@@ -31,6 +31,7 @@ all logs go to stderr.
 | `desktop_state` | Report connection state, displays, permissions and the last clipboard flag |
 | `desktop_disconnect` | Close the current session |
 | `desktop_screenshot` | Capture a display as PNG (returned as image content, optionally written to a file) |
+| `command_exec` | Run a one-shot shell command on the remote peer and return exit code, stdout and stderr |
 | `file_list` | List a remote directory, optionally filtering by `keyword` and paginating with `offset`/`limit` |
 | `file_mkdir` | Create a remote directory, including missing parents |
 | `file_read_text` | Read a small remote UTF-8 text file (max_bytes default 1 MiB, up to 4 MiB) |
@@ -68,6 +69,26 @@ to them; the per-call list does not stay held afterwards.
 
 `key_press` already covers the actions other MCP servers expose separately:
 `key_press("ctrl_alt_del")` and `key_press("lock_screen")`.
+
+## Remote command execution
+
+`command_exec(command, cwd?, timeout_ms?)` runs one non-interactive shell
+command on the remote peer (`cmd.exe /d /s /c` on Windows, `/bin/sh -c` on
+Unix) and returns JSON with `exit_code`, `stdout`, `stderr`, `timed_out`,
+`stdout_truncated`, `stderr_truncated` and `error`. `cwd` is optional; stdin is
+closed. `timeout_ms` defaults to 30000 and is capped at 300000; on timeout the
+process tree is killed and `timed_out` is true with `exit_code: null`. Each
+output stream keeps at most 256 KiB and drains the rest, setting its truncated
+flag when it overflows. A launch failure there is reported in the `error` field
+with `exit_code: null`; transport, permission and not-connected failures are tool
+errors.
+
+The tool reuses the `desktop_connect` credentials and opens a separate RustDesk
+terminal connection on first use, so the peer must allow remote terminal access
+(`enable-terminal`) and report the `command` feature in its `PeerInfo`
+(an older peer gets a clear "upgrade RustDesk on the peer" error).
+`desktop_disconnect` closes this connection too. The server path does not use
+ConPTY, so it also works on Windows 7.
 
 ## File operations
 
@@ -176,6 +197,11 @@ above is this machine's.
 - A connected session continuously receives the peer's video stream (it is
   parsed and dropped); this is inherent to how RustDesk serves screenshots.
 - The controlled peer must have `enable-keyboard` / `enable-clipboard` turned on.
+- `command_exec` needs `desktop_connect` first and requires the peer to allow
+  terminal access (`enable-terminal`) and support remote command execution
+  (`Features.command`). It is one-shot only: no interactive stdin, background
+  jobs or session reuse; each call starts a fresh shell. Output is capped at
+  256 KiB per stream.
 - File tools need `desktop_connect` first and require the peer to allow file
   transfer. Up to two transfers run concurrently and further transfers stay
   `queued`; `file_transfer_state`, `file_transfer_wait` and
@@ -192,6 +218,8 @@ above is this machine's.
 
 ## Roadmap
 
-P2 adds terminal, port forwarding and remote-agent primitives (widget tree,
-widget-level actions, set-of-mark screenshots) — still primitives only. Business
-workflows and GUI exploration belong to external skills, not to this server.
+P2 adds an interactive terminal, port forwarding and remote-agent primitives
+(widget tree, widget-level actions, set-of-mark screenshots) — still primitives
+only. Remote one-shot command execution is available now through
+`command_exec`. Business workflows and GUI exploration belong to external
+skills, not to this server.

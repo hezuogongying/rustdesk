@@ -9,7 +9,10 @@ use hbb_common::{
     protobuf::Message as _,
     Stream,
 };
-use rustdesk_mcp::{command::CommandSession, session::SessionConfig};
+use rustdesk_mcp::{
+    command::{CommandOutput, CommandSession},
+    session::SessionConfig,
+};
 
 fn config() -> SessionConfig {
     SessionConfig {
@@ -266,4 +269,45 @@ async fn network_timeout_drops_connection() {
     assert!(again.is_err());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(exec_count(&stub), 1);
+}
+
+#[test]
+fn command_output_json_maps_exit_error_and_timeout() {
+    let success = CommandOutput {
+        exit_code: Some(7),
+        stdout: "out".to_owned(),
+        stderr: "err".to_owned(),
+        timed_out: false,
+        stdout_truncated: true,
+        stderr_truncated: false,
+        error: None,
+    };
+    let value = serde_json::to_value(&success).unwrap();
+    assert_eq!(value["exit_code"], 7);
+    assert_eq!(value["stdout"], "out");
+    assert_eq!(value["stderr"], "err");
+    assert_eq!(value["timed_out"], false);
+    assert_eq!(value["stdout_truncated"], true);
+    assert_eq!(value["stderr_truncated"], false);
+    assert!(value["error"].is_null());
+
+    let failed = CommandOutput {
+        exit_code: None,
+        error: Some("boom".to_owned()),
+        ..success.clone()
+    };
+    let value = serde_json::to_value(&failed).unwrap();
+    assert!(value["exit_code"].is_null());
+    assert_eq!(value["error"], "boom");
+
+    let timed_out = CommandOutput {
+        exit_code: None,
+        timed_out: true,
+        error: None,
+        ..success.clone()
+    };
+    let value = serde_json::to_value(&timed_out).unwrap();
+    assert!(value["exit_code"].is_null());
+    assert_eq!(value["timed_out"], true);
+    assert!(value["error"].is_null());
 }
