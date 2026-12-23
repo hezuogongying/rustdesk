@@ -104,6 +104,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool command = 4;
 }
 
 message CodecAbility {
@@ -962,6 +963,24 @@ message TerminalResponse {
   }
 }
 
+message ExecCommand {
+  int32 id = 1;
+  string command = 2;
+  string cwd = 3;
+  uint32 timeout_ms = 4;
+}
+
+message ExecCommandResponse {
+  int32 id = 1;
+  string error = 2;
+  int32 exit_code = 3;
+  string stdout = 4;
+  string stderr = 5;
+  bool stdout_truncated = 6;
+  bool stderr_truncated = 7;
+  bool timed_out = 8;
+}
+
 message PortForwardOpen {
   int32 channel_id = 1;
   string host = 2;
@@ -1037,5 +1056,7 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    ExecCommand exec_command = 35;
+    ExecCommandResponse exec_command_response = 36;
   }
 }
