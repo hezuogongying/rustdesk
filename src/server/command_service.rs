@@ -17,7 +17,7 @@ pub const MAX_TIMEOUT_MS: u32 = 300_000;
 
 pub async fn execute(request: ExecCommand, user_token: Option<UserToken>) -> ExecCommandResponse {
     let id = request.id;
-    tokio::task::spawn_blocking(move || execute_blocking(request, user_token))
+    hbb_common::tokio::task::spawn_blocking(move || execute_blocking(request, user_token))
         .await
         .unwrap_or_else(|err| error_response(id, format!("command task failed: {err}")))
 }
