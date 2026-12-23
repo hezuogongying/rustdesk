@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use base::message_proto::permission_info::Permission;
-use base::message_proto::DisplayInfo;
+use base::message_proto::{permission_info::Permission, ControlKey, DisplayInfo, PeerInfo};
 use hbb_common::{
     anyhow::bail,
     base64::{engine::general_purpose::STANDARD, Engine},
+    uuid::Uuid,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -13,18 +13,25 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::{
+    command::CommandSession,
+    files::{self, FileSession, TransferProgress},
     input,
     session::{Session, SessionConfig, SessionState},
 };
 
-const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting.";
+const INSTRUCTIONS: &str = "RustDesk remote desktop control. Call desktop_connect(id, password) first; every other tool fails with a not-connected error until then. Coordinates are normalized 0.0-1.0 relative to the target display unless normalized=false. desktop_state reports displays, permissions and connection state; check it before acting. For long or non-ASCII text prefer paste_text over type_text. File tools reuse the desktop_connect credentials to open a separate RustDesk file-transfer connection on demand; the peer must allow file transfer. command_exec opens a separate RustDesk terminal connection on demand with the same credentials; the peer must allow remote terminal access and support remote command execution.";
 
 pub struct McpServer {
     tool_router: ToolRouter<Self>,
     session: Mutex<Option<Arc<Session>>>,
+    last_config: Mutex<Option<SessionConfig>>,
+    file_session: Mutex<Option<Arc<FileSession>>>,
+    command_session: Mutex<Option<Arc<CommandSession>>>,
+    transfers: Mutex<HashMap<String, Arc<TransferEntry>>>,
+    transfer_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -39,8 +46,33 @@ pub struct ScreenshotArgs {
     pub save_path: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CommandExecArgs {
+    #[schemars(
+        description = "shell command to run on the remote peer (cmd.exe /d /s /c on Windows, /bin/sh -c on Unix)"
+    )]
+    pub command: String,
+    #[schemars(description = "working directory for the command; optional")]
+    pub cwd: Option<String>,
+    #[schemars(description = "timeout in milliseconds; default 30000, maximum 300000")]
+    pub timeout_ms: Option<u32>,
+}
+
+fn peer_supports_command(peer_info: Option<&PeerInfo>) -> bool {
+    peer_info
+        .and_then(|info| info.features.as_ref())
+        .map(|features| features.command)
+        .unwrap_or(false)
+}
+
 fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn default_true() -> bool {
@@ -68,6 +100,11 @@ pub struct MousePointArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this move: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -90,6 +127,11 @@ pub struct MouseClickArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this click: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -120,6 +162,11 @@ pub struct MouseDragArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether coordinates are normalized; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this drag: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -144,6 +191,11 @@ pub struct MouseScrollArgs {
     #[serde(default = "default_true")]
     #[schemars(description = "whether x/y are normalized coordinates; defaults to true")]
     pub normalized: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "modifier keys to hold for this scroll: ctrl, alt, shift, meta/win/cmd"
+    )]
+    pub modifiers: Vec<String>,
     #[schemars(
         description = "display index from desktop_state; default is the peer's current display"
     )]
@@ -166,8 +218,14 @@ pub struct KeyNameArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TypeTextArgs {
+    #[schemars(description = "text to type; prefer paste_text for long or non-ASCII text")]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PasteTextArgs {
     #[schemars(
-        description = "text to type; for CJK text prefer clipboard_set + key_press(\"ctrl+v\")"
+        description = "text to put on the remote clipboard and paste; it replaces the remote clipboard"
     )]
     pub text: String,
 }
@@ -198,6 +256,247 @@ pub struct ConnectArgs {
 pub struct ClipboardSetArgs {
     #[schemars(description = "text to put on the remote clipboard")]
     pub text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileListArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "remote directory path; empty or omitted lists the peer's home directory"
+    )]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "include hidden files and directories; defaults to false")]
+    pub include_hidden: bool,
+    #[serde(default)]
+    #[schemars(description = "optional case-insensitive substring filter on entry names")]
+    pub keyword: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "number of matching entries to skip; defaults to 0")]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "maximum number of entries to return; omit for all")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransferWaitArgs {
+    #[schemars(description = "transfer id returned by file_upload or file_download")]
+    pub transfer_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "maximum time to wait in milliseconds; defaults to 30000, max 300000"
+    )]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileTextReadArgs {
+    #[schemars(description = "absolute path of the UTF-8 text file on the remote peer")]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(description = "maximum file size in bytes; defaults to 1048576, max 4194304")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileTextWriteArgs {
+    #[schemars(description = "absolute path of the text file on the remote peer")]
+    pub path: String,
+    #[schemars(description = "UTF-8 text to write (max 1 MiB)")]
+    pub text: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing remote file; defaults to true. If false, an existing target fails without changing it"
+    )]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransferIdArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "transfer id returned by file_upload or file_download; omit for all transfers"
+    )]
+    pub transfer_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum TransferOutcome {
+    Running,
+    Done { files: usize, bytes: u64 },
+    Failed(String),
+    Cancelled,
+}
+
+struct TransferEntry {
+    id: String,
+    direction: &'static str,
+    local_path: String,
+    remote_path: String,
+    overwrite: bool,
+    progress: TransferProgress,
+    outcome: std::sync::Mutex<TransferOutcome>,
+    cancel_notify: Notify,
+    started_at: Instant,
+}
+
+impl TransferEntry {
+    fn new(
+        id: String,
+        direction: &'static str,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+    ) -> Self {
+        Self {
+            id,
+            direction,
+            local_path,
+            remote_path,
+            overwrite,
+            progress: TransferProgress::new(),
+            outcome: std::sync::Mutex::new(TransferOutcome::Running),
+            cancel_notify: Notify::new(),
+            started_at: Instant::now(),
+        }
+    }
+
+    fn set_outcome(&self, outcome: TransferOutcome) {
+        let mut guard = self.outcome.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = outcome;
+    }
+
+    fn outcome(&self) -> TransferOutcome {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn cancel(&self) -> bool {
+        if !matches!(self.outcome(), TransferOutcome::Running) || self.progress.is_cancelled() {
+            return false;
+        }
+        self.progress.cancel();
+        self.cancel_notify.notify_one();
+        true
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let (transferred, total, _cancelled) = self.progress.snapshot();
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let speed = if elapsed > 0.0 {
+            transferred as f64 / elapsed
+        } else {
+            0.0
+        };
+        let percent = if total > 0 {
+            ((transferred.min(total) as f64 / total as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let remaining_secs = if speed > 0.0 && total > transferred {
+            Some(((total - transferred) as f64 / speed).ceil() as u64)
+        } else {
+            None
+        };
+        let outcome = self.outcome();
+        let status = match &outcome {
+            TransferOutcome::Running => {
+                if self.progress.is_started() {
+                    "running"
+                } else {
+                    "queued"
+                }
+            }
+            TransferOutcome::Done { .. } => "done",
+            TransferOutcome::Failed(_) => "failed",
+            TransferOutcome::Cancelled => "cancelled",
+        };
+        let (files, bytes) = match &outcome {
+            TransferOutcome::Done { files, bytes } => (Some(*files), Some(*bytes)),
+            _ => (None, None),
+        };
+        let error = match &outcome {
+            TransferOutcome::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        json!({
+            "transfer_id": self.id,
+            "direction": self.direction,
+            "status": status,
+            "local_path": self.local_path,
+            "remote_path": self.remote_path,
+            "overwrite": self.overwrite,
+            "files": files,
+            "bytes": bytes,
+            "transferred_bytes": transferred,
+            "total_bytes": total,
+            "percent": percent,
+            "speed_bytes_per_sec": speed.round() as u64,
+            "elapsed_secs": elapsed,
+            "remaining_secs": remaining_secs,
+            "error": error,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilePathArgs {
+    #[schemars(description = "absolute path on the remote peer")]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileRenameArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub path: String,
+    #[schemars(description = "new name (no path separators)")]
+    pub new_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileRemoveArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(description = "delete a directory and its contents recursively; defaults to false")]
+    pub recursive: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileUploadArgs {
+    #[schemars(description = "local path of the file or directory to upload")]
+    pub local_path: String,
+    #[schemars(
+        description = "remote destination path: the file path for a local file, or the directory path for a local directory"
+    )]
+    pub remote_path: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing remote file; defaults to true. If false, an existing target fails the upload"
+    )]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileDownloadArgs {
+    #[schemars(description = "absolute path of the file or directory on the remote peer")]
+    pub remote_path: String,
+    #[schemars(
+        description = "local destination path: the file path for a remote file, or the directory path for a remote directory"
+    )]
+    pub local_path: String,
+    #[serde(default = "default_overwrite")]
+    #[schemars(
+        description = "overwrite an existing local target; defaults to true. If false, an existing target fails the download"
+    )]
+    pub overwrite: bool,
+}
+
+fn default_overwrite() -> bool {
+    true
 }
 
 fn permission(state: &SessionState, permission: Permission) -> bool {
@@ -272,6 +571,10 @@ fn resolve_point(
     input::pixel_to_absolute(x as i32, y as i32, display)
 }
 
+fn modifiers_or_error(names: &[String]) -> Result<Vec<ControlKey>, CallToolResult> {
+    input::modifier_keys(names).map_err(|err| tool_error(err.to_string()))
+}
+
 fn mouse_result(sent: &[&str], x: i32, y: i32, display: i32) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(
         json!({ "sent": sent, "x": x, "y": y, "display": display }).to_string(),
@@ -284,6 +587,11 @@ impl McpServer {
         Self {
             tool_router: Self::tool_router(),
             session: Mutex::new(None),
+            last_config: Mutex::new(None),
+            file_session: Mutex::new(None),
+            command_session: Mutex::new(None),
+            transfers: Mutex::new(HashMap::new()),
+            transfer_semaphore: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -301,6 +609,163 @@ impl McpServer {
             Some(reason) => format!("not connected: {reason}"),
             None => "not connected: call desktop_connect first".to_owned(),
         }))
+    }
+
+    async fn file_session(&self) -> Result<Arc<FileSession>, CallToolResult> {
+        if let Some(existing) = self.file_session.lock().await.as_ref().cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+        }
+        let cfg = match self.last_config.lock().await.clone() {
+            Some(cfg) => cfg,
+            None => return Err(tool_error("not connected: call desktop_connect first")),
+        };
+        let session = match FileSession::connect(cfg).await {
+            Ok(session) => Arc::new(session),
+            Err(err) => {
+                return Err(tool_error(format!(
+                    "file transfer connection failed: {err}"
+                )))
+            }
+        };
+        *self.file_session.lock().await = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn command_session(&self) -> Result<Arc<CommandSession>, CallToolResult> {
+        let session = self.session().await?;
+        if !peer_supports_command(session.state().peer_info.as_ref()) {
+            return Err(tool_error(
+                "peer does not support remote command execution; upgrade RustDesk on the peer",
+            ));
+        }
+        if let Some(existing) = self.command_session.lock().await.as_ref().cloned() {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+        }
+        let cfg = match self.last_config.lock().await.clone() {
+            Some(cfg) => cfg,
+            None => return Err(tool_error("not connected: call desktop_connect first")),
+        };
+        let session = match CommandSession::connect(cfg).await {
+            Ok(session) => Arc::new(session),
+            Err(err) => {
+                return Err(tool_error(format!(
+                    "command execution connection failed: {err}"
+                )))
+            }
+        };
+        *self.command_session.lock().await = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn start_transfer(
+        &self,
+        direction: &'static str,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+    ) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let id = Uuid::new_v4().to_string();
+        let entry = Arc::new(TransferEntry::new(
+            id.clone(),
+            direction,
+            local_path.clone(),
+            remote_path.clone(),
+            overwrite,
+        ));
+        let state = entry.to_json();
+        {
+            let mut transfers = self.transfers.lock().await;
+            const MAX_TRANSFER_HISTORY: usize = 100;
+            if transfers.len() >= MAX_TRANSFER_HISTORY {
+                let mut finished: Vec<(Instant, String)> = transfers
+                    .iter()
+                    .filter(|(_, entry)| !matches!(entry.outcome(), TransferOutcome::Running))
+                    .map(|(id, entry)| (entry.started_at, id.clone()))
+                    .collect();
+                finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, finished_id) in finished {
+                    if transfers.len() < MAX_TRANSFER_HISTORY {
+                        break;
+                    }
+                    transfers.remove(&finished_id);
+                }
+            }
+            transfers.insert(id, entry.clone());
+        }
+        let task_entry = entry;
+        let semaphore = self.transfer_semaphore.clone();
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                permit = semaphore.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        task_entry.set_outcome(TransferOutcome::Failed(
+                            "transfer queue is closed".to_owned(),
+                        ));
+                        return;
+                    }
+                },
+                _ = task_entry.cancel_notify.notified() => {
+                    task_entry.set_outcome(TransferOutcome::Cancelled);
+                    return;
+                }
+            };
+            if task_entry.progress.is_cancelled() {
+                drop(permit);
+                task_entry.set_outcome(TransferOutcome::Cancelled);
+                return;
+            }
+            task_entry.progress.mark_started();
+            let result = if direction == "upload" {
+                session
+                    .upload_with_progress(
+                        &local_path,
+                        &remote_path,
+                        overwrite,
+                        Some(&task_entry.progress),
+                    )
+                    .await
+            } else {
+                session
+                    .download_with_progress(
+                        &remote_path,
+                        &local_path,
+                        overwrite,
+                        Some(&task_entry.progress),
+                    )
+                    .await
+            };
+            drop(permit);
+            let outcome = match result {
+                Ok(report) => {
+                    if task_entry.progress.is_cancelled() {
+                        TransferOutcome::Cancelled
+                    } else {
+                        TransferOutcome::Done {
+                            files: report.files,
+                            bytes: report.bytes,
+                        }
+                    }
+                }
+                Err(err) => {
+                    if task_entry.progress.is_cancelled() {
+                        TransferOutcome::Cancelled
+                    } else {
+                        TransferOutcome::Failed(err.to_string())
+                    }
+                }
+            };
+            task_entry.set_outcome(outcome);
+        });
+        CallToolResult::success(vec![ContentBlock::text(state.to_string())])
     }
 
     pub fn tool_names() -> Vec<String> {
@@ -348,11 +813,14 @@ impl McpServer {
             rendezvous_key,
             force_relay: args.relay,
         };
-        let session = match Session::connect(cfg).await {
+        let session = match Session::connect(cfg.clone()).await {
             Ok(session) => session,
             Err(err) => return tool_error(err.to_string()),
         };
         let value = state_json(&session.state());
+        *self.last_config.lock().await = Some(cfg);
+        *self.file_session.lock().await = None;
+        *self.command_session.lock().await = None;
         *self.session.lock().await = Some(Arc::new(session));
         CallToolResult::success(vec![ContentBlock::text(value.to_string())])
     }
@@ -362,6 +830,17 @@ impl McpServer {
         description = "Close the current remote desktop session."
     )]
     async fn desktop_disconnect(&self) -> CallToolResult {
+        *self.last_config.lock().await = None;
+        let running: Vec<Arc<TransferEntry>> = {
+            let transfers = self.transfers.lock().await;
+            transfers.values().cloned().collect()
+        };
+        for entry in running {
+            entry.progress.cancel();
+        }
+        self.transfers.lock().await.clear();
+        drop(self.file_session.lock().await.take());
+        drop(self.command_session.lock().await.take());
         let session = self.session.lock().await.take();
         let Some(session) = session else {
             return tool_error("not connected");
@@ -413,7 +892,7 @@ impl McpServer {
             Err(err) => return tool_error(err.to_string()),
         };
         if let Some(path) = args.save_path.as_deref() {
-            if let Err(err) = std::fs::write(path, &png) {
+            if let Err(err) = tokio::fs::write(path, &png).await {
                 return tool_error(format!("failed to write {path}: {err}"));
             }
         }
@@ -456,8 +935,17 @@ impl McpServer {
             Ok(point) => point,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_MOVE, 0), x, y)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
+                x,
+                y,
+                modifiers,
+            )
             .await
         {
             return tool_error(err.to_string());
@@ -486,12 +974,19 @@ impl McpServer {
             Ok(button) => button,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for mask in [
             input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
             input::mouse_mask(input::MOUSE_TYPE_DOWN, button),
             input::mouse_mask(input::MOUSE_TYPE_UP, button),
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -524,6 +1019,10 @@ impl McpServer {
         };
         let down = input::mouse_mask(input::MOUSE_TYPE_DOWN, button);
         let up = input::mouse_mask(input::MOUSE_TYPE_UP, button);
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for mask in [
             input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
             down,
@@ -531,7 +1030,10 @@ impl McpServer {
             down,
             up,
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -566,13 +1068,20 @@ impl McpServer {
         let down = input::mouse_mask(input::MOUSE_TYPE_DOWN, button);
         let up = input::mouse_mask(input::MOUSE_TYPE_UP, button);
         let move_mask = input::mouse_mask(input::MOUSE_TYPE_MOVE, 0);
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         for (mask, x, y) in [
             (move_mask, from_x, from_y),
             (down, from_x, from_y),
             (move_mask, to_x, to_y),
             (up, to_x, to_y),
         ] {
-            if let Err(err) = session.send_mouse(mask, x, y).await {
+            if let Err(err) = session
+                .send_mouse_with_modifiers(mask, x, y, modifiers.clone())
+                .await
+            {
                 return tool_error(err.to_string());
             }
         }
@@ -607,14 +1116,28 @@ impl McpServer {
             Ok(delta) => delta,
             Err(err) => return tool_error(err.to_string()),
         };
+        let modifiers = match modifiers_or_error(&args.modifiers) {
+            Ok(modifiers) => modifiers,
+            Err(error) => return error,
+        };
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_MOVE, 0), x, y)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_MOVE, 0),
+                x,
+                y,
+                modifiers.clone(),
+            )
             .await
         {
             return tool_error(err.to_string());
         }
         if let Err(err) = session
-            .send_mouse(input::mouse_mask(input::MOUSE_TYPE_WHEEL, 0), dx, dy)
+            .send_mouse_with_modifiers(
+                input::mouse_mask(input::MOUSE_TYPE_WHEEL, 0),
+                dx,
+                dy,
+                modifiers,
+            )
             .await
         {
             return tool_error(err.to_string());
@@ -711,6 +1234,25 @@ impl McpServer {
     }
 
     #[tool(
+        name = "paste_text",
+        description = "Put text on the remote clipboard and paste it with Ctrl+V (Command+V on macOS). Prefer this over type_text for long text, code and CJK. It replaces the remote clipboard and delivery is not acknowledged; verify the result with desktop_screenshot before submitting."
+    )]
+    async fn paste_text(&self, Parameters(args): Parameters<PasteTextArgs>) -> CallToolResult {
+        let session = match self.session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let chars = args.text.chars().count();
+        let bytes = args.text.len();
+        if let Err(err) = session.paste_text(&args.text).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "pasted": true, "chars": chars, "bytes": bytes }).to_string(),
+        )])
+    }
+
+    #[tool(
         name = "clipboard_set",
         description = "Send text to the clipboard of the remote desktop."
     )]
@@ -749,6 +1291,328 @@ impl McpServer {
             ),
         }
     }
+
+    #[tool(
+        name = "file_list",
+        description = "List a directory on the remote peer. Uses a separate file-transfer connection opened automatically with the current desktop_connect credentials."
+    )]
+    async fn file_list(&self, Parameters(args): Parameters<FileListArgs>) -> CallToolResult {
+        if matches!(args.limit, Some(0)) {
+            return tool_error("limit must be >= 1");
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let path = args.path.unwrap_or_default();
+        let dir = match session.list_dir(&path, args.include_hidden).await {
+            Ok(dir) => dir,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        let offset = args.offset.unwrap_or(0);
+        let (entries, total, truncated, next_offset, has_more) =
+            files::filter_entries(&dir.entries, args.keyword.as_deref(), offset, args.limit);
+        let entries: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "type": files::entry_kind(entry),
+                    "is_dir": files::is_dir_entry(entry),
+                    "size": entry.size,
+                    "modified_time": entry.modified_time,
+                    "hidden": entry.is_hidden,
+                })
+            })
+            .collect();
+        let meta = json!({
+            "path": dir.path,
+            "offset": offset,
+            "count": entries.len(),
+            "total": total,
+            "truncated": truncated,
+            "next_offset": next_offset,
+            "has_more": has_more,
+            "entries": entries,
+        });
+        CallToolResult::success(vec![ContentBlock::text(meta.to_string())])
+    }
+
+    #[tool(
+        name = "file_mkdir",
+        description = "Create a directory on the remote peer (including missing parent directories)."
+    )]
+    async fn file_mkdir(&self, Parameters(args): Parameters<FilePathArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.mkdir(&args.path).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "created": args.path }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_rename",
+        description = "Rename a file or directory on the remote peer."
+    )]
+    async fn file_rename(&self, Parameters(args): Parameters<FileRenameArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.rename(&args.path, &args.new_name).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "renamed": args.path, "new_name": args.new_name }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_remove",
+        description = "Delete a file or directory on the remote peer; directories need recursive=true to remove their contents."
+    )]
+    async fn file_remove(&self, Parameters(args): Parameters<FileRemoveArgs>) -> CallToolResult {
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Err(err) = session.remove(&args.path, args.recursive).await {
+            return tool_error(err.to_string());
+        }
+        CallToolResult::success(vec![ContentBlock::text(
+            json!({ "removed": args.path, "recursive": args.recursive }).to_string(),
+        )])
+    }
+
+    #[tool(
+        name = "file_upload",
+        description = "Start uploading a local file or directory to the remote peer over a RustDesk file-transfer connection. Returns a transfer_id immediately; poll file_transfer_state for progress. remote_path is the exact destination path (file path or directory path)."
+    )]
+    async fn file_upload(&self, Parameters(args): Parameters<FileUploadArgs>) -> CallToolResult {
+        self.start_transfer("upload", args.local_path, args.remote_path, args.overwrite)
+            .await
+    }
+
+    #[tool(
+        name = "file_download",
+        description = "Start downloading a remote file or directory to the local machine over a RustDesk file-transfer connection. Returns a transfer_id immediately; poll file_transfer_state for progress. local_path is the exact destination path (file path or directory path)."
+    )]
+    async fn file_download(
+        &self,
+        Parameters(args): Parameters<FileDownloadArgs>,
+    ) -> CallToolResult {
+        self.start_transfer(
+            "download",
+            args.local_path,
+            args.remote_path,
+            args.overwrite,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "file_transfer_wait",
+        description = "Wait for a file transfer to finish or until timeout_ms elapses (default 30000, max 300000). Returns the current transfer state and timed_out."
+    )]
+    async fn file_transfer_wait(
+        &self,
+        Parameters(args): Parameters<TransferWaitArgs>,
+    ) -> CallToolResult {
+        let timeout_ms = args.timeout_ms.unwrap_or(30_000).min(300_000);
+        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let entry = {
+                let transfers = self.transfers.lock().await;
+                match transfers.get(&args.transfer_id) {
+                    Some(entry) => entry.clone(),
+                    None => return tool_error(format!("transfer not found: {}", args.transfer_id)),
+                }
+            };
+            let running = matches!(entry.outcome(), TransferOutcome::Running);
+            let now = Instant::now();
+            if !running || now >= deadline {
+                let mut state = entry.to_json();
+                state["timed_out"] = json!(!running);
+                return CallToolResult::success(vec![ContentBlock::text(state.to_string())]);
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(100));
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    #[tool(
+        name = "file_read_text",
+        description = "Read a small UTF-8 text file from the remote peer (default max_bytes 1048576, max 4194304) and return its text."
+    )]
+    async fn file_read_text(
+        &self,
+        Parameters(args): Parameters<FileTextReadArgs>,
+    ) -> CallToolResult {
+        let max_bytes = args.max_bytes.unwrap_or(1_048_576);
+        if max_bytes == 0 || max_bytes > 4_194_304 {
+            return tool_error("max_bytes must be between 1 and 4194304");
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let _permit = match self.transfer_semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return tool_error("transfer queue is closed"),
+        };
+        match session.read_text(&args.path, max_bytes).await {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(
+                json!({ "path": args.path, "bytes": text.len(), "text": text }).to_string(),
+            )]),
+            Err(err) => tool_error(err.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "file_write_text",
+        description = "Write UTF-8 text to a remote file (max 1 MiB). Does not overwrite an existing remote file unless overwrite is true; failed writes keep the original file."
+    )]
+    async fn file_write_text(
+        &self,
+        Parameters(args): Parameters<FileTextWriteArgs>,
+    ) -> CallToolResult {
+        if args.text.len() > files::MAX_TEXT_WRITE_BYTES {
+            return tool_error(format!(
+                "text is {} bytes, larger than {} bytes",
+                args.text.len(),
+                files::MAX_TEXT_WRITE_BYTES
+            ));
+        }
+        let session = match self.file_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let _permit = match self.transfer_semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return tool_error("transfer queue is closed"),
+        };
+        match session
+            .write_text(&args.path, &args.text, args.overwrite)
+            .await
+        {
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(
+                json!({
+                    "written": true,
+                    "path": args.path,
+                    "bytes": args.text.len(),
+                    "overwrite": args.overwrite,
+                    "files": report.files,
+                })
+                .to_string(),
+            )]),
+            Err(err) => tool_error(err.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "file_transfer_state",
+        description = "Report progress, speed and status of a file transfer task, or list all tasks when transfer_id is omitted."
+    )]
+    async fn file_transfer_state(
+        &self,
+        Parameters(args): Parameters<TransferIdArgs>,
+    ) -> CallToolResult {
+        let value = {
+            let transfers = self.transfers.lock().await;
+            match args.transfer_id {
+                Some(id) => match transfers.get(&id) {
+                    Some(entry) => entry.to_json(),
+                    None => return tool_error(format!("transfer not found: {id}")),
+                },
+                None => {
+                    let mut entries: Vec<Arc<TransferEntry>> =
+                        transfers.values().cloned().collect();
+                    entries.sort_by(|a, b| {
+                        a.started_at
+                            .cmp(&b.started_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    let items: Vec<serde_json::Value> =
+                        entries.iter().map(|entry| entry.to_json()).collect();
+                    json!({ "transfers": items, "count": items.len() })
+                }
+            }
+        };
+        CallToolResult::success(vec![ContentBlock::text(value.to_string())])
+    }
+
+    #[tool(
+        name = "file_transfer_cancel",
+        description = "Request cancellation of one file transfer task, or all running tasks when transfer_id is omitted."
+    )]
+    async fn file_transfer_cancel(
+        &self,
+        Parameters(args): Parameters<TransferIdArgs>,
+    ) -> CallToolResult {
+        match args.transfer_id {
+            Some(id) => {
+                let entry = {
+                    let transfers = self.transfers.lock().await;
+                    transfers.get(&id).cloned()
+                };
+                let Some(entry) = entry else {
+                    return tool_error(format!("transfer not found: {id}"));
+                };
+                let requested = entry.cancel();
+                CallToolResult::success(vec![ContentBlock::text(
+                    json!({
+                        "transfer_id": id,
+                        "cancel_requested": requested,
+                        "state": entry.to_json(),
+                    })
+                    .to_string(),
+                )])
+            }
+            None => {
+                let entries: Vec<Arc<TransferEntry>> = {
+                    let transfers = self.transfers.lock().await;
+                    transfers.values().cloned().collect()
+                };
+                let cancelled: Vec<String> = entries
+                    .iter()
+                    .filter(|entry| entry.cancel())
+                    .map(|entry| entry.id.clone())
+                    .collect();
+                CallToolResult::success(vec![ContentBlock::text(
+                    json!({ "cancel_requested": cancelled, "count": cancelled.len() }).to_string(),
+                )])
+            }
+        }
+    }
+
+    #[tool(
+        name = "command_exec",
+        description = "Execute a one-shot shell command on the remote peer and return its exit code, stdout and stderr."
+    )]
+    async fn command_exec(&self, Parameters(args): Parameters<CommandExecArgs>) -> CallToolResult {
+        let session = match self.command_session().await {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        let output = match session
+            .execute(&args.command, args.cwd.as_deref(), args.timeout_ms)
+            .await
+        {
+            Ok(output) => output,
+            Err(err) => return tool_error(err.to_string()),
+        };
+        match serde_json::to_string(&output) {
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(err) => tool_error(format!("failed to serialize command output: {err}")),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -775,10 +1639,22 @@ mod tests {
             vec![
                 "clipboard_get",
                 "clipboard_set",
+                "command_exec",
                 "desktop_connect",
                 "desktop_disconnect",
                 "desktop_screenshot",
                 "desktop_state",
+                "file_download",
+                "file_list",
+                "file_mkdir",
+                "file_read_text",
+                "file_remove",
+                "file_rename",
+                "file_transfer_cancel",
+                "file_transfer_state",
+                "file_transfer_wait",
+                "file_upload",
+                "file_write_text",
                 "key_down",
                 "key_press",
                 "key_up",
@@ -787,6 +1663,7 @@ mod tests {
                 "mouse_drag",
                 "mouse_move",
                 "mouse_scroll",
+                "paste_text",
                 "type_text",
             ]
         );
@@ -808,6 +1685,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn command_exec_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .command_exec(Parameters(CommandExecArgs {
+                command: "echo hi".to_owned(),
+                cwd: None,
+                timeout_ms: None,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn command_exec_checks_peer_feature_before_connecting() {
+        let server = McpServer::new();
+        *server.session.lock().await = Some(Arc::new(Session::with_peer_info_for_test(Some(
+            PeerInfo::default(),
+        ))));
+        *server.last_config.lock().await = Some(SessionConfig {
+            peer_id: "1".to_owned(),
+            password: String::new(),
+            rendezvous_server: "127.0.0.1:1".to_owned(),
+            rendezvous_key: String::new(),
+            force_relay: false,
+        });
+        let result = server
+            .command_exec(Parameters(CommandExecArgs {
+                command: "echo hi".to_owned(),
+                cwd: None,
+                timeout_ms: None,
+            }))
+            .await;
+        let text = text_of(&result);
+        assert!(
+            text.contains("does not support remote command"),
+            "text: {text}"
+        );
+        assert!(server.command_session.lock().await.is_none());
+    }
+
+    #[test]
+    fn peer_supports_command_requires_feature_flag() {
+        use base::message_proto::{Features, PeerInfo};
+        assert!(!peer_supports_command(None));
+        let no_features = PeerInfo::default();
+        assert!(!peer_supports_command(Some(&no_features)));
+        let unsupported = PeerInfo {
+            features: Some(Features {
+                command: false,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        assert!(!peer_supports_command(Some(&unsupported)));
+        let supported = PeerInfo {
+            features: Some(Features {
+                command: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        assert!(peer_supports_command(Some(&supported)));
+    }
+
+    #[tokio::test]
     async fn desktop_state_reports_disconnected_without_session() {
         let result = McpServer::new().desktop_state().await;
         assert_eq!(result.is_error, Some(false));
@@ -817,6 +1760,16 @@ mod tests {
     #[tokio::test]
     async fn clipboard_get_without_session_reports_not_connected() {
         let result = McpServer::new().clipboard_get().await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn paste_text_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .paste_text(Parameters(PasteTextArgs {
+                text: "hello".to_owned(),
+            }))
+            .await;
         assert!(text_of(&result).contains("not connected: call desktop_connect first"));
     }
 
@@ -834,5 +1787,81 @@ mod tests {
     async fn desktop_disconnect_without_session_reports_not_connected() {
         let result = McpServer::new().desktop_disconnect().await;
         assert_eq!(text_of(&result), "not connected");
+    }
+
+    #[tokio::test]
+    async fn file_list_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .file_list(Parameters(FileListArgs {
+                path: None,
+                include_hidden: false,
+                keyword: None,
+                offset: None,
+                limit: None,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn file_upload_without_session_reports_not_connected() {
+        let result = McpServer::new()
+            .file_upload(Parameters(FileUploadArgs {
+                local_path: "/tmp/a".to_owned(),
+                remote_path: "/tmp/a".to_owned(),
+                overwrite: true,
+            }))
+            .await;
+        assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_state_without_transfers_is_empty() {
+        let result = McpServer::new()
+            .file_transfer_state(Parameters(TransferIdArgs { transfer_id: None }))
+            .await;
+        let text = text_of(&result);
+        assert!(text.contains("\"count\":0"));
+        assert!(text.contains("\"transfers\":[]"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_cancel_without_transfers_is_empty() {
+        let result = McpServer::new()
+            .file_transfer_cancel(Parameters(TransferIdArgs { transfer_id: None }))
+            .await;
+        let text = text_of(&result);
+        assert!(text.contains("\"count\":0"));
+        assert!(text.contains("\"cancel_requested\":[]"));
+    }
+
+    #[tokio::test]
+    async fn file_transfer_wait_unknown_reports_not_found() {
+        let result = McpServer::new()
+            .file_transfer_wait(Parameters(TransferWaitArgs {
+                transfer_id: "missing".to_owned(),
+                timeout_ms: Some(100),
+            }))
+            .await;
+        assert!(text_of(&result).contains("transfer not found: missing"));
+    }
+
+    #[tokio::test]
+    async fn file_text_tools_without_session_report_not_connected() {
+        let read = McpServer::new()
+            .file_read_text(Parameters(FileTextReadArgs {
+                path: "/tmp/a".to_owned(),
+                max_bytes: None,
+            }))
+            .await;
+        assert!(text_of(&read).contains("not connected: call desktop_connect first"));
+        let write = McpServer::new()
+            .file_write_text(Parameters(FileTextWriteArgs {
+                path: "/tmp/a".to_owned(),
+                text: "hi".to_owned(),
+                overwrite: true,
+            }))
+            .await;
+        assert!(text_of(&write).contains("not connected: call desktop_connect first"));
     }
 }

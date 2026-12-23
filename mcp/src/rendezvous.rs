@@ -114,9 +114,12 @@ pub async fn connect(
         _ => bail!("unexpected rendezvous response"),
     }
 
+    let local_addr = socket.local_addr();
+    drop(socket);
+
     if !force_relay {
         if let Some(addr) = peer_addr {
-            match connect_tcp_local(addr, None, CONNECT_TIMEOUT).await {
+            match connect_tcp_local(addr, Some(local_addr), CONNECT_TIMEOUT).await {
                 Ok(conn) => {
                     return Ok(RendezvousOutcome {
                         conn,

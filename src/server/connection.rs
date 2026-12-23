@@ -2200,6 +2200,7 @@ impl Connection<'_> {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            command: cfg!(not(any(target_os = "android", target_os = "ios"))),
             ..Default::default()
         })
         .into();
@@ -4283,6 +4284,15 @@ impl Connection<'_> {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     log::warn!("Terminal action received but not supported on this platform");
                 }
+                Some(message::Union::ExecCommand(request)) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.handle_exec_command(request).await;
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let _ = request;
+                        log::warn!("Exec command received but not supported on this platform");
+                    }
+                }
                 _ => {}
             }
         }
@@ -6296,6 +6306,7 @@ impl Connection<'_> {
     fn is_terminal_scoped_message(msg: &Message) -> bool {
         match msg.union.as_ref() {
             Some(message::Union::TerminalAction(_)) => true,
+            Some(message::Union::ExecCommand(_)) => true,
             Some(message::Union::Misc(misc)) => Self::is_terminal_scoped_misc(misc),
             _ => false,
         }
@@ -6443,6 +6454,8 @@ impl Connection<'_> {
             Some(message::Union::ScreenshotResponse(_)) => "screenshot_response",
             Some(message::Union::TerminalAction(_)) => "terminal_action",
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
+            Some(message::Union::ExecCommand(_)) => "exec_command",
+            Some(message::Union::ExecCommandResponse(_)) => "exec_command_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
@@ -6597,6 +6610,55 @@ impl Connection<'_> {
 
         Ok(())
     }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn send_exec_command_response(&mut self, response: ExecCommandResponse) {
+        let mut msg_out = Message::new();
+        msg_out.set_exec_command_response(response);
+        self.send(msg_out).await;
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn handle_exec_command(&mut self, request: ExecCommand) {
+        if !self.terminal {
+            let response = exec_command_error(
+                &request,
+                "command execution is not available on this connection",
+            );
+            self.send_exec_command_response(response).await;
+            return;
+        }
+        let Some(user_token) = self.terminal_user_token.as_ref() else {
+            let response = exec_command_error(&request, "terminal user token is not set");
+            self.send_exec_command_response(response).await;
+            return;
+        };
+        let token = user_token.to_terminal_service_token();
+        dispatch_exec_command(self.inner.clone(), request, token);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn exec_command_error(request: &ExecCommand, message: impl Into<String>) -> ExecCommandResponse {
+    let mut response = ExecCommandResponse::new();
+    response.id = request.id;
+    response.exit_code = -1;
+    response.error = message.into();
+    response
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn dispatch_exec_command(
+    mut inner: ConnInner,
+    request: ExecCommand,
+    user_token: Option<terminal_service::UserToken>,
+) {
+    tokio::spawn(async move {
+        let response = command_service::execute(request, user_token).await;
+        let mut msg_out = Message::new();
+        msg_out.set_exec_command_response(response);
+        inner.send(msg_out.into());
+    });
 }
 
 #[cfg(feature = "flutter")]
@@ -8023,12 +8085,17 @@ mod test {
                         msg(|m| m.set_port_forward_channel(PortForwardChannel::new())),
                         Some("port_forward_channel"),
                     ),
+                    (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
                 ],
             ),
             (
                 AuthConnType::Terminal,
                 vec![
                     (msg(|m| m.set_terminal_action(TerminalAction::new())), None),
+                    (msg(|m| m.set_exec_command(ExecCommand::new())), None),
                     (
                         option_msg(|o| o.terminal_persistent = BoolOption::Yes.into()),
                         None,
@@ -8139,6 +8206,10 @@ mod test {
                         Some("terminal_action"),
                     ),
                     (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
+                    (
                         misc_msg(|m| m.set_switch_sides_request(SwitchSidesRequest::new())),
                         Some("misc.switch_sides_request"),
                     ),
@@ -8172,6 +8243,10 @@ mod test {
                         Some("terminal_action"),
                     ),
                     (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
+                    (
                         msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
                         Some("screenshot_request"),
                     ),
@@ -8202,6 +8277,19 @@ mod test {
     }
 
     #[test]
+    fn message_family_names_command_messages() {
+        let mut command = Message::new();
+        command.set_exec_command(ExecCommand::new());
+        assert_eq!(Connection::message_family(&command), "exec_command");
+        let mut response = Message::new();
+        response.set_exec_command_response(ExecCommandResponse::new());
+        assert_eq!(
+            Connection::message_family(&response),
+            "exec_command_response"
+        );
+    }
+
+    #[test]
     fn session_scope_login_options_are_limited_to_authenticated_session_type() {
         let mut option = OptionMessage::new();
         option.image_quality = ImageQuality::Balanced.into();
@@ -8225,6 +8313,46 @@ mod test {
             Connection::scoped_login_option(AuthConnType::FileTransfer, &option);
         assert!(scoped.is_none());
         assert_eq!(violation, Some("login.option"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn exec_command_dispatch_does_not_block_connection_loop() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let inner = ConnInner::new(42, Some(tx), None);
+        let request = ExecCommand {
+            id: 9,
+            command: "sleep 0.3; echo ok".to_owned(),
+            timeout_ms: 5000,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        dispatch_exec_command(inner, request, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let (_, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(message::Union::ExecCommandResponse(response)) = msg.union.as_ref() else {
+            panic!("expected ExecCommandResponse");
+        };
+        assert_eq!(response.id, 9);
+        assert_eq!(response.error, "");
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.stdout.trim(), "ok");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn exec_command_validation_error_sets_exit_code() {
+        let request = ExecCommand {
+            id: 3,
+            ..Default::default()
+        };
+        let response = exec_command_error(&request, "bad command");
+        assert_eq!(response.id, 3);
+        assert_eq!(response.exit_code, -1);
+        assert_eq!(response.error, "bad command");
     }
 
     #[test]

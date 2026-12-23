@@ -5,7 +5,7 @@ use std::time::Duration;
 use base::message_proto::{
     message, misc, permission_info::Permission, CaptureDisplays, Clipboard, ClipboardFormat,
     ControlKey, DisplayInfo, KeyEvent, KeyboardMode, Message, Misc, PeerInfo, PermissionInfo,
-    TestDelay,
+    SwitchDisplay, TestDelay,
 };
 use hbb_common::{
     base64::{engine::general_purpose::STANDARD, Engine},
@@ -487,6 +487,128 @@ async fn clipboard_get_without_content_is_an_error() {
 }
 
 #[tokio::test]
+async fn paste_text_sends_clipboard_then_ctrl_v() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session.paste_text("hi 你好").await.unwrap();
+
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::KeyEvent(event))
+                if event.control_key() == ControlKey::Control && !event.down && !event.press
+        )
+    })
+    .await
+    .expect("the stub should have read the final control key release");
+
+    let messages = stub.received.lock().unwrap().clone();
+    let clipboard = messages
+        .iter()
+        .find_map(|msg| match &msg.union {
+            Some(message::Union::Clipboard(clipboard)) => Some(clipboard),
+            _ => None,
+        })
+        .expect("the text must be put on the clipboard");
+    assert_eq!(clipboard.content.as_ref(), "hi 你好".as_bytes());
+
+    let events: Vec<_> = messages
+        .iter()
+        .filter_map(|msg| match &msg.union {
+            Some(message::Union::KeyEvent(event)) => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(events[0].down && !events[0].press);
+    assert_eq!(events[0].control_key(), ControlKey::Control);
+    assert!(events[1].press && !events[1].down);
+    assert_eq!(events[1].chr(), 'v' as u32);
+    assert_eq!(events[1].modifiers, vec![ControlKey::Control.into()]);
+}
+
+#[tokio::test]
+async fn paste_text_uses_command_on_macos() {
+    let peer_info = PeerInfo {
+        platform: "Mac OS".to_owned(),
+        displays: vec![DisplayInfo {
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        }],
+        current_display: 0,
+        version: "1.5.4".to_owned(),
+        ..Default::default()
+    };
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        peer_info: Some(peer_info),
+        ..Default::default()
+    })
+    .await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session.paste_text("hi").await.unwrap();
+
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::KeyEvent(event))
+                if event.control_key() == ControlKey::Meta && !event.down && !event.press
+        )
+    })
+    .await
+    .expect("the stub should have read the final command key release");
+
+    let target = stub
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|msg| match &msg.union {
+            Some(message::Union::KeyEvent(event)) if event.press && !event.down => {
+                Some(event.clone())
+            }
+            _ => None,
+        })
+        .expect("the paste shortcut must press a key");
+    assert_eq!(target.chr(), 'v' as u32);
+    assert_eq!(target.modifiers, vec![ControlKey::Meta.into()]);
+}
+
+#[tokio::test]
+async fn mouse_events_carry_explicit_modifiers() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    session
+        .send_mouse_with_modifiers(0, 10, 20, vec![ControlKey::Control, ControlKey::Shift])
+        .await
+        .unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event))
+                if event.modifiers
+                    == vec![ControlKey::Control.into(), ControlKey::Shift.into()]
+        )
+    })
+    .await
+    .expect("explicit modifiers must be reported with the mouse event");
+
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event)) if event.modifiers.is_empty()
+        )
+    })
+    .await
+    .expect("explicit modifiers must not stick to later events");
+}
+
+#[tokio::test]
 async fn type_text_sends_seq_event() {
     let stub = common::spawn_session_stub(Default::default()).await;
     let session = attach(&stub, "pw").await.unwrap();
@@ -555,6 +677,38 @@ async fn display_errors_are_reported() {
 }
 
 #[tokio::test]
+async fn connect_through_rendezvous_punch_and_login() {
+    let png = vec![9u8, 8, 7];
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        screenshot: common::StubScreenshot::Reply {
+            msg: String::new(),
+            data: png.clone(),
+        },
+        ..Default::default()
+    })
+    .await;
+    let hbbs =
+        common::spawn_fake_hbbs(stub.addr, stub.signed_id_pk.clone(), common::rs_keypair().1).await;
+    let cfg = SessionConfig {
+        peer_id: common::peer_id().to_owned(),
+        password: "pw".to_owned(),
+        rendezvous_server: hbbs.to_string(),
+        rendezvous_key: STANDARD.encode(common::rs_keypair().0),
+        force_relay: false,
+    };
+
+    let session = Session::connect(cfg)
+        .await
+        .expect("the full rendezvous and login path should succeed");
+    assert!(session.state().connected);
+    let captured = session
+        .screenshot(None, 5000)
+        .await
+        .expect("screenshot over the punched connection");
+    assert_eq!(captured.as_ref(), png.as_slice());
+}
+
+#[tokio::test]
 async fn keyboard_permission_off_rejects_input() {
     let stub = common::spawn_session_stub(common::StubPeerConfig {
         after_login: vec![permission(Permission::Keyboard, false)],
@@ -573,4 +727,114 @@ async fn keyboard_permission_off_rejects_input() {
         .await
         .expect_err("input must be rejected while keyboard permission is off");
     assert!(err.to_string().contains("keyboard"), "{err}");
+}
+
+#[tokio::test]
+async fn keyless_peer_logs_in_in_the_clear() {
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        identity: common::StubIdentity::Plaintext,
+        ..Default::default()
+    })
+    .await;
+    assert!(stub.signed_id_pk.is_empty());
+
+    let session = attach(&stub, "pw")
+        .await
+        .expect("a keyless peer must still log in");
+    assert!(session.state().connected);
+}
+
+#[tokio::test]
+async fn invalid_signed_identity_is_rejected() {
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        identity: common::StubIdentity::InvalidSignature,
+        ..Default::default()
+    })
+    .await;
+
+    let err = match attach(&stub, "pw").await {
+        Ok(_) => panic!("an unverifiable identity must not open a session"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("invalid peer identity"), "{err}");
+}
+
+#[tokio::test]
+async fn mouse_events_carry_held_modifiers() {
+    let stub = common::spawn_session_stub(Default::default()).await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    for event in
+        rustdesk_mcp::input::key_events_for_name("ctrl", rustdesk_mcp::input::KeyAction::Down)
+            .unwrap()
+    {
+        session.send_key(event).await.unwrap();
+    }
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event))
+                if event.modifiers == vec![ControlKey::Control.into()]
+        )
+    })
+    .await
+    .expect("the held control key must be reported with the mouse event");
+
+    for event in
+        rustdesk_mcp::input::key_events_for_name("ctrl", rustdesk_mcp::input::KeyAction::Up)
+            .unwrap()
+    {
+        session.send_key(event).await.unwrap();
+    }
+    session.send_mouse(0, 10, 20).await.unwrap();
+    common::wait_for(&stub.received, |msg| {
+        matches!(
+            &msg.union,
+            Some(message::Union::MouseEvent(event)) if event.modifiers.is_empty()
+        )
+    })
+    .await
+    .expect("the released control key must not be reported");
+}
+
+#[tokio::test]
+async fn switch_display_updates_geometry_and_current_display() {
+    let mut switch = Misc::new();
+    switch.set_switch_display(SwitchDisplay {
+        display: 0,
+        x: 10,
+        y: 20,
+        width: 1280,
+        height: 720,
+        ..Default::default()
+    });
+    let mut message = Message::new();
+    message.set_misc(switch);
+
+    let stub = common::spawn_session_stub(common::StubPeerConfig {
+        after_login: vec![message],
+        ..Default::default()
+    })
+    .await;
+    let session = attach(&stub, "pw").await.unwrap();
+
+    let state = wait_until(&session, |state| {
+        state
+            .peer_info
+            .as_ref()
+            .is_some_and(|peer| peer.displays[0].width == 1280)
+    })
+    .await;
+    let peer = state.peer_info.unwrap();
+    assert_eq!(
+        (
+            peer.displays[0].x,
+            peer.displays[0].y,
+            peer.displays[0].width,
+            peer.displays[0].height,
+        ),
+        (10, 20, 1280, 720)
+    );
+    assert_eq!(peer.current_display, 0);
 }
