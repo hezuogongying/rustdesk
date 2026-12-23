@@ -7,6 +7,7 @@ use base::message_proto::{
     key_event, login_request, login_response, message, misc, permission_info::Permission,
     CaptureDisplays, Clipboard, ClipboardFormat, ControlKey, DisplayInfo, FileTransfer, KeyEvent,
     LoginRequest, Message, Misc, MouseEvent, PeerInfo, PublicKey, ScreenshotRequest, SwitchDisplay,
+    Terminal,
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
@@ -390,11 +391,26 @@ pub(crate) async fn login_file(
     login_with(
         conn,
         cfg,
-        Some(FileTransfer {
+        Some(login_request::Union::FileTransfer(FileTransfer {
             dir: String::new(),
             show_hidden: false,
             ..Default::default()
-        }),
+        })),
+    )
+    .await
+}
+
+pub(crate) async fn login_terminal(
+    conn: &mut Stream,
+    cfg: &SessionConfig,
+) -> ResultType<(PeerInfo, HashMap<i32, bool>)> {
+    login_with(
+        conn,
+        cfg,
+        Some(login_request::Union::Terminal(Terminal {
+            service_id: String::new(),
+            ..Default::default()
+        })),
     )
     .await
 }
@@ -402,7 +418,7 @@ pub(crate) async fn login_file(
 async fn login_with(
     conn: &mut Stream,
     cfg: &SessionConfig,
-    file_transfer: Option<FileTransfer>,
+    login_union: Option<login_request::Union>,
 ) -> ResultType<(PeerInfo, HashMap<i32, bool>)> {
     let bytes = match timeout(READ_TIMEOUT, conn.next()).await {
         Ok(Some(Ok(bytes))) => bytes,
@@ -429,7 +445,7 @@ async fn login_with(
         my_platform: whoami::platform().to_string(),
         version: rendezvous::PROTOCOL_VERSION.to_owned(),
         session_id: rand::random::<u64>(),
-        union: file_transfer.map(login_request::Union::FileTransfer),
+        union: login_union,
         ..Default::default()
     });
     conn.send(&msg_out).await?;
