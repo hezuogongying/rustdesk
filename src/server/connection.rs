@@ -2200,6 +2200,7 @@ impl Connection<'_> {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            command: cfg!(not(any(target_os = "android", target_os = "ios"))),
             ..Default::default()
         })
         .into();
@@ -4283,6 +4284,15 @@ impl Connection<'_> {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     log::warn!("Terminal action received but not supported on this platform");
                 }
+                Some(message::Union::ExecCommand(request)) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.handle_exec_command(request).await;
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        let _ = request;
+                        log::warn!("Exec command received but not supported on this platform");
+                    }
+                }
                 _ => {}
             }
         }
@@ -6296,6 +6306,7 @@ impl Connection<'_> {
     fn is_terminal_scoped_message(msg: &Message) -> bool {
         match msg.union.as_ref() {
             Some(message::Union::TerminalAction(_)) => true,
+            Some(message::Union::ExecCommand(_)) => true,
             Some(message::Union::Misc(misc)) => Self::is_terminal_scoped_misc(misc),
             _ => false,
         }
@@ -6443,6 +6454,8 @@ impl Connection<'_> {
             Some(message::Union::ScreenshotResponse(_)) => "screenshot_response",
             Some(message::Union::TerminalAction(_)) => "terminal_action",
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
+            Some(message::Union::ExecCommand(_)) => "exec_command",
+            Some(message::Union::ExecCommandResponse(_)) => "exec_command_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
@@ -6596,6 +6609,27 @@ impl Connection<'_> {
         }
 
         Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn handle_exec_command(&mut self, request: ExecCommand) {
+        let response = if !self.terminal {
+            let mut response = ExecCommandResponse::new();
+            response.id = request.id;
+            response.error = "command execution is not available on this connection".to_owned();
+            response
+        } else if let Some(user_token) = self.terminal_user_token.as_ref() {
+            let token = user_token.to_terminal_service_token();
+            command_service::execute(request, token).await
+        } else {
+            let mut response = ExecCommandResponse::new();
+            response.id = request.id;
+            response.error = "terminal user token is not set".to_owned();
+            response
+        };
+        let mut msg_out = Message::new();
+        msg_out.set_exec_command_response(response);
+        self.send(msg_out).await;
     }
 }
 
@@ -8023,12 +8057,17 @@ mod test {
                         msg(|m| m.set_port_forward_channel(PortForwardChannel::new())),
                         Some("port_forward_channel"),
                     ),
+                    (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
                 ],
             ),
             (
                 AuthConnType::Terminal,
                 vec![
                     (msg(|m| m.set_terminal_action(TerminalAction::new())), None),
+                    (msg(|m| m.set_exec_command(ExecCommand::new())), None),
                     (
                         option_msg(|o| o.terminal_persistent = BoolOption::Yes.into()),
                         None,
@@ -8139,6 +8178,10 @@ mod test {
                         Some("terminal_action"),
                     ),
                     (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
+                    (
                         misc_msg(|m| m.set_switch_sides_request(SwitchSidesRequest::new())),
                         Some("misc.switch_sides_request"),
                     ),
@@ -8172,6 +8215,10 @@ mod test {
                         Some("terminal_action"),
                     ),
                     (
+                        msg(|m| m.set_exec_command(ExecCommand::new())),
+                        Some("exec_command"),
+                    ),
+                    (
                         msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
                         Some("screenshot_request"),
                     ),
@@ -8199,6 +8246,19 @@ mod test {
         for (conn_type, messages) in cases {
             assert_scopes(conn_type, messages);
         }
+    }
+
+    #[test]
+    fn message_family_names_command_messages() {
+        let mut command = Message::new();
+        command.set_exec_command(ExecCommand::new());
+        assert_eq!(Connection::message_family(&command), "exec_command");
+        let mut response = Message::new();
+        response.set_exec_command_response(ExecCommandResponse::new());
+        assert_eq!(
+            Connection::message_family(&response),
+            "exec_command_response"
+        );
     }
 
     #[test]
