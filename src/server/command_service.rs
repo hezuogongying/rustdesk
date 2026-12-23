@@ -461,7 +461,7 @@ fn run_with_user_token(
     let job = OwnedHandle::new(create_job()?);
 
     let comspec = comspec();
-    let mut app_wide = wide_os(&comspec);
+    let app_wide = wide_os(&comspec);
     let cmd_line = format!("\"{}\" /d /s /c {}", comspec.to_string_lossy(), command);
     let mut cmd_wide = wide_os(std::ffi::OsStr::new(&cmd_line));
     let cwd_wide = if cwd.is_empty() {
@@ -577,6 +577,7 @@ fn run_with_user_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{
         fs,
         path::PathBuf,
@@ -593,6 +594,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "rustdesk-command-{name}-{}-{}",
