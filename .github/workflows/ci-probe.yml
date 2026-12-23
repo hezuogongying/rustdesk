@@ -1,9 +1,0 @@
-name: ci-probe
-on:
-  push:
-    branches: [ci/win11-command-test]
-jobs:
-  probe:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo actions-ok
