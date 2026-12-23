@@ -185,8 +185,9 @@ pub async fn execute(
 沿用 `mcp/src/files.rs` 的 `FileSession` 模式实现 `CommandSession`：
 
 - 独立于桌面会话和文件会话，按需建立第三条 RustDesk 连接（使用 `desktop_connect` 保存的 `SessionConfig`）。
+- 建立命令连接之前，先检查当前桌面会话已经从 `desktop_connect` 登录响应拿到的 `PeerInfo.features.command`。如果缺失或为 `false`，直接返回明确错误（例如 “peer does not support remote command execution; upgrade RustDesk on the peer”），**完全不发起 Terminal 登录连接**。这样连不支持 `LoginRequest::Terminal` 的老版本受控端也不会被误当成普通远程桌面登录（旧服务端解析未知 union 时会走远程桌面分支）。新服务端的所有桌面登录响应 `PeerInfo.features` 都带 `command` 位，因此该前置校验可行。
 - 新增 `session::login_terminal(conn, cfg)`：与 `login_with` 相同，但 `LoginRequest.union = Some(login_request::Union::Terminal(Terminal { service_id: String::new() }))`。提取 `login_with` 的 union 参数即可，不复用 `FileTransfer` 特定逻辑。
-- 登录返回 `PeerInfo` 后检查 `peer_info.features.command == true`；否则关闭连接并返回明确错误（例如 “peer does not support remote command execution; upgrade RustDesk on the peer”）。注意不要检查 `features.terminal`（Win7 上它为 false）。
+- 命令连接登录返回 `PeerInfo` 后再次检查 `peer_info.features.command == true` 作为兜底；否则关闭连接并返回同样的错误。注意不要检查 `features.terminal`（Win7 上它为 false）。
 - actor 持有一条 `Stream`，通过 mpsc 串行处理请求：生成递增 `id`，发送 `ExecCommand`，读取消息直到匹配 `id` 的 `ExecCommandResponse`；忽略无关 keepalive/其他消息或用现有 session 的处理方式（需要处理 `TestDelay` 回显，避免服务端等待）。若等不到响应（网络超时 = `timeout_ms + 10s` 余量），丢弃该连接并返回传输错误，防止下一次命令读到过期响应。
 - `CommandSession::execute(command, cwd, timeout_ms) -> Result<CommandOutput>`，其中服务端返回的 `error` 字段作为业务结果返回（不是传输错误），以便 MCP 输出 JSON 中带上错误信息。
 
@@ -238,7 +239,7 @@ args:
 ## 兼容性
 
 - 新字段全部是 protobuf 新字段/新 oneof 分支，旧客户端/服务端解析时忽略未知字段。
-- 老版本受控端：不发送 `features.command`，MCP 在发送命令前就返回明确升级提示，不会挂起。
+- 老版本受控端：不发送 `features.command`，MCP 在建立命令专用连接前就检查桌面会话的 `PeerInfo.features.command` 并返回明确升级提示，不会挂起，也不会向旧端发送它不认识的 `LoginRequest::Terminal`。
 - 旧版本 MCP/客户端连接到新服务端：不调用 `command_exec`，行为不变；`Features.command` 对旧客户端是未知字段。
 - 新服务端新增的 `ExecCommandResponse` 只在有连接发送 `ExecCommand` 时产生，不影响现有远程桌面会话。
 
@@ -261,7 +262,7 @@ args:
 - `mcp` 现有测试更新工具名列表为 28 个。
 - 使用现有 stub peer 测试模式（`mcp/tests/`）：
   - 对端 `features.command = true` 时，`command_exec` 返回正确 JSON（exit_code/stdout/stderr/truncated/timed_out/error 映射）。
-  - 对端 `features.command` 缺失或 false 时返回明确错误且不发送 `ExecCommand`。
+  - 对端 `features.command` 缺失或 false 时（无论出现在桌面会话 `PeerInfo` 还是命令连接登录响应中）返回明确错误，且桌面会话判定不支持时不发起 Terminal 登录连接、不发送 `ExecCommand`。
   - 对端返回 `error` 响应时 JSON 正确映射；传输超时不挂死。
   - 未连接时调用返回 not-connected。
 - 在支持的平台上跑 `mcp` 的 `cargo test`；注意 `mcp/` 是独立 workspace（本机使用 rustup stable 工具链，`cd mcp && cargo test`）。
