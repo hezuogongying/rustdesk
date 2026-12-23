@@ -123,6 +123,21 @@ impl Session {
         Ok(Session { tx, state })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_peer_info_for_test(peer_info: Option<PeerInfo>) -> Self {
+        let (tx, _rx) = mpsc::channel(1);
+        let state = Arc::new(Mutex::new(SessionState {
+            peer_id: "peer".to_owned(),
+            connected: true,
+            via_relay: false,
+            peer_info,
+            permissions: HashMap::new(),
+            last_clipboard: None,
+            last_error: None,
+        }));
+        Session { tx, state }
+    }
+
     pub fn state(&self) -> SessionState {
         lock_state(&self.state).clone()
     }

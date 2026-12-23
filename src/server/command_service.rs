@@ -1,7 +1,8 @@
 use base::message_proto::{ExecCommand, ExecCommandResponse};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     io::Read,
-    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -146,6 +147,34 @@ fn join_reader(handle: thread::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
     handle.join().unwrap_or_else(|_| (Vec::new(), false))
 }
 
+struct Readers {
+    stdout: thread::JoinHandle<(Vec<u8>, bool)>,
+    stderr: thread::JoinHandle<(Vec<u8>, bool)>,
+}
+
+impl Readers {
+    fn new(stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static) -> Self {
+        Self {
+            stdout: spawn_reader(stdout),
+            stderr: spawn_reader(stderr),
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> bool {
+        while !(self.stdout.is_finished() && self.stderr.is_finished()) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    fn join(self) -> ((Vec<u8>, bool), (Vec<u8>, bool)) {
+        (join_reader(self.stdout), join_reader(self.stderr))
+    }
+}
+
 #[cfg(unix)]
 fn run_command(
     command: &str,
@@ -179,8 +208,8 @@ fn run_command(
         .stderr
         .take()
         .ok_or_else(|| "stderr pipe unavailable".to_owned())?;
-    let stdout_reader = spawn_reader(stdout);
-    let stderr_reader = spawn_reader(stderr);
+    let readers = Readers::new(stdout, stderr);
+    let pid = child.id() as i32;
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut timed_out = false;
@@ -194,7 +223,7 @@ fn run_command(
                 if Instant::now() >= deadline {
                     timed_out = true;
                     unsafe {
-                        hbb_common::libc::kill(-(child.id() as i32), hbb_common::libc::SIGKILL);
+                        hbb_common::libc::kill(-pid, hbb_common::libc::SIGKILL);
                     }
                     let _ = child.kill();
                     break child
@@ -206,8 +235,13 @@ fn run_command(
         }
     };
 
-    let (stdout, stdout_truncated) = join_reader(stdout_reader);
-    let (stderr, stderr_truncated) = join_reader(stderr_reader);
+    if !timed_out && !readers.wait_until(deadline) {
+        timed_out = true;
+        unsafe {
+            hbb_common::libc::kill(-pid, hbb_common::libc::SIGKILL);
+        }
+    }
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = readers.join();
     let exit_code = if timed_out {
         -1
     } else {
@@ -260,83 +294,139 @@ fn wide_os(value: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn cmd_command_line(comspec: &std::ffi::OsStr, command: &str) -> String {
+    format!("\"{}\" /d /s /c \"{}\"", comspec.to_string_lossy(), command)
+}
+
+#[cfg(windows)]
 fn run_as_self(command: &str, cwd: &str, timeout_ms: u32) -> Result<RunOutput, String> {
-    use std::{
-        os::windows::{io::AsRawHandle, process::CommandExt},
-        process::Command,
-    };
-    use windows::Win32::{
-        Foundation::HANDLE,
-        System::{JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW},
+    use std::os::windows::io::FromRawHandle;
+    use windows::{
+        core::{PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::{
+                JobObjects::{AssignProcessToJobObject, TerminateJobObject},
+                Threading::{
+                    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
+                    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION,
+                    STARTF_USESTDHANDLES, STARTUPINFOW,
+                },
+            },
+        },
     };
 
-    let mut cmd = Command::new(comspec());
-    cmd.arg("/d")
-        .arg("/s")
-        .arg("/c")
-        .raw_arg(command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0);
-    if !cwd.is_empty() {
-        cmd.current_dir(cwd);
+    let (stdin_read, stdin_write) = create_pipe()?;
+    let stdin_read = OwnedHandle::new(stdin_read);
+    unsafe {
+        let _ = CloseHandle(stdin_write);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to spawn command: {err}"))?;
+    let (stdout_read, stdout_write) = create_pipe()?;
+    let stdout_read = OwnedHandle::new(stdout_read);
+    let stdout_write = OwnedHandle::new(stdout_write);
+    let (stderr_read, stderr_write) = create_pipe()?;
+    let stderr_read = OwnedHandle::new(stderr_read);
+    let stderr_write = OwnedHandle::new(stderr_write);
     let job = OwnedHandle::new(create_job()?);
-    if let Err(err) = unsafe { AssignProcessToJobObject(job.get(), HANDLE(child.as_raw_handle())) }
-    {
-        let _ = child.kill();
-        let _ = child.wait();
+
+    let comspec = comspec();
+    let app_wide = wide_os(&comspec);
+    let cmd_line = cmd_command_line(&comspec, command);
+    let mut cmd_wide = wide_os(std::ffi::OsStr::new(&cmd_line));
+    let cwd_wide = if cwd.is_empty() {
+        None
+    } else {
+        Some(wide_os(std::ffi::OsStr::new(cwd)))
+    };
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map(|wide| PCWSTR::from_raw(wide.as_ptr()))
+        .unwrap_or_else(PCWSTR::null);
+
+    let mut si = unsafe { std::mem::zeroed::<STARTUPINFOW>() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = stdin_read.get();
+    si.hStdOutput = stdout_write.get();
+    si.hStdError = stderr_write.get();
+    let mut pi = unsafe { std::mem::zeroed::<PROCESS_INFORMATION>() };
+
+    let created = unsafe {
+        CreateProcessW(
+            PCWSTR::from_raw(app_wide.as_ptr()),
+            Some(PWSTR::from_raw(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            None,
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    if let Err(err) = created {
+        return Err(format!("failed to create process: {err}"));
+    }
+    let thread_handle = OwnedHandle::new(pi.hThread);
+    let process_handle = OwnedHandle::new(pi.hProcess);
+    if let Err(err) = unsafe { AssignProcessToJobObject(job.get(), process_handle.get()) } {
+        unsafe {
+            let _ = TerminateProcess(process_handle.get(), 1);
+            let _ = WaitForSingleObject(process_handle.get(), 5000);
+        }
         return Err(format!("failed to assign command to job: {err}"));
     }
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "stdout pipe unavailable".to_owned())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "stderr pipe unavailable".to_owned())?;
-    let stdout_reader = spawn_reader(stdout);
-    let stderr_reader = spawn_reader(stderr);
+    if unsafe { ResumeThread(thread_handle.get()) } == u32::MAX {
+        unsafe {
+            let _ = TerminateJobObject(job.get(), 1);
+            let _ = WaitForSingleObject(process_handle.get(), 5000);
+        }
+        return Err("failed to resume command process".to_owned());
+    }
+    drop(thread_handle);
+    drop(stdin_read);
+    drop(stdout_write);
+    drop(stderr_write);
+
+    let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read.release().0) };
+    let stderr_file = unsafe { std::fs::File::from_raw_handle(stderr_read.release().0) };
+    let readers = Readers::new(stdout_file, stderr_file);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut timed_out = false;
-    let status = loop {
-        match child
-            .try_wait()
-            .map_err(|err| format!("failed to wait for command: {err}"))?
-        {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    unsafe {
-                        let _ =
-                            windows::Win32::System::JobObjects::TerminateJobObject(job.get(), 1);
-                    }
-                    let _ = child.kill();
-                    break child
-                        .wait()
-                        .map_err(|err| format!("failed to reap command: {err}"))?;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+    let exit_code = loop {
+        if unsafe { WaitForSingleObject(process_handle.get(), 0) } == WAIT_OBJECT_0 {
+            let mut code = 0u32;
+            unsafe { GetExitCodeProcess(process_handle.get(), &mut code) }
+                .map_err(|err| format!("failed to get exit code: {err}"))?;
+            break code as i32;
         }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            unsafe {
+                let terminated = TerminateJobObject(job.get(), 1).is_ok();
+                if !terminated {
+                    let _ = TerminateProcess(process_handle.get(), 1);
+                }
+                let _ = WaitForSingleObject(process_handle.get(), 5000);
+            }
+            break -1;
+        }
+        thread::sleep(Duration::from_millis(10));
     };
 
-    let (stdout, stdout_truncated) = join_reader(stdout_reader);
-    let (stderr, stderr_truncated) = join_reader(stderr_reader);
-    let exit_code = if timed_out {
-        -1
-    } else {
-        status.code().unwrap_or(-1)
-    };
+    if !timed_out && !readers.wait_until(deadline) {
+        timed_out = true;
+        unsafe {
+            if TerminateJobObject(job.get(), 1).is_err() {
+                let _ = TerminateProcess(process_handle.get(), 1);
+            }
+        }
+    }
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = readers.join();
     Ok(RunOutput {
-        exit_code,
+        exit_code: if timed_out { -1 } else { exit_code },
         stdout,
         stderr,
         stdout_truncated,
@@ -462,7 +552,7 @@ fn run_with_user_token(
 
     let comspec = comspec();
     let app_wide = wide_os(&comspec);
-    let cmd_line = format!("\"{}\" /d /s /c {}", comspec.to_string_lossy(), command);
+    let cmd_line = cmd_command_line(&comspec, command);
     let mut cmd_wide = wide_os(std::ffi::OsStr::new(&cmd_line));
     let cwd_wide = if cwd.is_empty() {
         None
@@ -524,10 +614,19 @@ fn run_with_user_token(
     }
     let thread_handle = OwnedHandle::new(pi.hThread);
     let process_handle = OwnedHandle::new(pi.hProcess);
-    unsafe {
-        AssignProcessToJobObject(job.get(), process_handle.get())
-            .map_err(|err| format!("failed to assign command to job: {err}"))?;
-        ResumeThread(thread_handle.get());
+    if let Err(err) = unsafe { AssignProcessToJobObject(job.get(), process_handle.get()) } {
+        unsafe {
+            let _ = TerminateProcess(process_handle.get(), 1);
+            let _ = WaitForSingleObject(process_handle.get(), 5000);
+        }
+        return Err(format!("failed to assign command to job: {err}"));
+    }
+    if unsafe { ResumeThread(thread_handle.get()) } == u32::MAX {
+        unsafe {
+            let _ = TerminateJobObject(job.get(), 1);
+            let _ = WaitForSingleObject(process_handle.get(), 5000);
+        }
+        return Err("failed to resume command process".to_owned());
     }
     drop(thread_handle);
     drop(stdin_read);
@@ -536,8 +635,7 @@ fn run_with_user_token(
 
     let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read.release().0) };
     let stderr_file = unsafe { std::fs::File::from_raw_handle(stderr_read.release().0) };
-    let stdout_reader = spawn_reader(stdout_file);
-    let stderr_reader = spawn_reader(stderr_file);
+    let readers = Readers::new(stdout_file, stderr_file);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut timed_out = false;
@@ -562,10 +660,17 @@ fn run_with_user_token(
         thread::sleep(Duration::from_millis(10));
     };
 
-    let (stdout, stdout_truncated) = join_reader(stdout_reader);
-    let (stderr, stderr_truncated) = join_reader(stderr_reader);
+    if !timed_out && !readers.wait_until(deadline) {
+        timed_out = true;
+        unsafe {
+            if TerminateJobObject(job.get(), 1).is_err() {
+                let _ = TerminateProcess(process_handle.get(), 1);
+            }
+        }
+    }
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = readers.join();
     Ok(RunOutput {
-        exit_code,
+        exit_code: if timed_out { -1 } else { exit_code },
         stdout,
         stderr,
         stdout_truncated,
@@ -718,6 +823,71 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(!alive, "child process {pid} survived timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn times_out_when_background_child_holds_pipes() {
+        let dir = temp_dir("background");
+        let pid_file = dir.join("pid");
+        let mut req = request(
+            &format!("sleep 5 & echo $! > {}; echo hi", pid_file.display()),
+            300,
+        );
+        req.cwd = dir.to_string_lossy().into_owned();
+        let started = Instant::now();
+        let response = execute_blocking(req, None);
+        assert_eq!(response.error, "");
+        assert!(response.timed_out);
+        assert_eq!(response.exit_code, -1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let pid = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let mut alive = true;
+        for _ in 0..50 {
+            if unsafe { hbb_common::libc::kill(pid, 0) } == -1 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            unsafe {
+                hbb_common::libc::kill(pid, hbb_common::libc::SIGKILL);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!alive, "background child {pid} survived timeout");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runs_quoted_command_path_on_windows() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "rustdesk command {}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bat = dir.join("hello.bat");
+        fs::write(&bat, "@echo quoted-ok\r\n").unwrap();
+        let response = execute_blocking(request(&format!("\"{}\"", bat.display()), 0), None);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(response.error, "");
+        assert_eq!(response.exit_code, 0);
+        assert!(
+            response.stdout.to_ascii_lowercase().contains("quoted-ok"),
+            "stdout: {}",
+            response.stdout
+        );
     }
 
     #[cfg(windows)]

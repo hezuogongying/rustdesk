@@ -6612,25 +6612,53 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    async fn handle_exec_command(&mut self, request: ExecCommand) {
-        let response = if !self.terminal {
-            let mut response = ExecCommandResponse::new();
-            response.id = request.id;
-            response.error = "command execution is not available on this connection".to_owned();
-            response
-        } else if let Some(user_token) = self.terminal_user_token.as_ref() {
-            let token = user_token.to_terminal_service_token();
-            command_service::execute(request, token).await
-        } else {
-            let mut response = ExecCommandResponse::new();
-            response.id = request.id;
-            response.error = "terminal user token is not set".to_owned();
-            response
-        };
+    async fn send_exec_command_response(&mut self, response: ExecCommandResponse) {
         let mut msg_out = Message::new();
         msg_out.set_exec_command_response(response);
         self.send(msg_out).await;
     }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn handle_exec_command(&mut self, request: ExecCommand) {
+        if !self.terminal {
+            let response = exec_command_error(
+                &request,
+                "command execution is not available on this connection",
+            );
+            self.send_exec_command_response(response).await;
+            return;
+        }
+        let Some(user_token) = self.terminal_user_token.as_ref() else {
+            let response = exec_command_error(&request, "terminal user token is not set");
+            self.send_exec_command_response(response).await;
+            return;
+        };
+        let token = user_token.to_terminal_service_token();
+        dispatch_exec_command(self.inner.clone(), request, token);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn exec_command_error(request: &ExecCommand, message: impl Into<String>) -> ExecCommandResponse {
+    let mut response = ExecCommandResponse::new();
+    response.id = request.id;
+    response.exit_code = -1;
+    response.error = message.into();
+    response
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn dispatch_exec_command(
+    mut inner: ConnInner,
+    request: ExecCommand,
+    user_token: Option<terminal_service::UserToken>,
+) {
+    tokio::spawn(async move {
+        let response = command_service::execute(request, user_token).await;
+        let mut msg_out = Message::new();
+        msg_out.set_exec_command_response(response);
+        inner.send(msg_out.into());
+    });
 }
 
 #[cfg(feature = "flutter")]
@@ -8285,6 +8313,46 @@ mod test {
             Connection::scoped_login_option(AuthConnType::FileTransfer, &option);
         assert!(scoped.is_none());
         assert_eq!(violation, Some("login.option"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn exec_command_dispatch_does_not_block_connection_loop() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let inner = ConnInner::new(42, Some(tx), None);
+        let request = ExecCommand {
+            id: 9,
+            command: "sleep 0.3; echo ok".to_owned(),
+            timeout_ms: 5000,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        dispatch_exec_command(inner, request, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let (_, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(message::Union::ExecCommandResponse(response)) = msg.union.as_ref() else {
+            panic!("expected ExecCommandResponse");
+        };
+        assert_eq!(response.id, 9);
+        assert_eq!(response.error, "");
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.stdout.trim(), "ok");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn exec_command_validation_error_sets_exit_code() {
+        let request = ExecCommand {
+            id: 3,
+            ..Default::default()
+        };
+        let response = exec_command_error(&request, "bad command");
+        assert_eq!(response.id, 3);
+        assert_eq!(response.exit_code, -1);
+        assert_eq!(response.error, "bad command");
     }
 
     #[test]

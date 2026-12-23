@@ -49,7 +49,7 @@ pub struct ScreenshotArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CommandExecArgs {
     #[schemars(
-        description = "shell command to run on the remote peer (cmd.exe /c on Windows, /bin/sh -c on Unix)"
+        description = "shell command to run on the remote peer (cmd.exe /d /s /c on Windows, /bin/sh -c on Unix)"
     )]
     pub command: String,
     #[schemars(description = "working directory for the command; optional")]
@@ -1694,6 +1694,34 @@ mod tests {
             }))
             .await;
         assert!(text_of(&result).contains("not connected: call desktop_connect first"));
+    }
+
+    #[tokio::test]
+    async fn command_exec_checks_peer_feature_before_connecting() {
+        let server = McpServer::new();
+        *server.session.lock().await = Some(Arc::new(Session::with_peer_info_for_test(Some(
+            PeerInfo::default(),
+        ))));
+        *server.last_config.lock().await = Some(SessionConfig {
+            peer_id: "1".to_owned(),
+            password: String::new(),
+            rendezvous_server: "127.0.0.1:1".to_owned(),
+            rendezvous_key: String::new(),
+            force_relay: false,
+        });
+        let result = server
+            .command_exec(Parameters(CommandExecArgs {
+                command: "echo hi".to_owned(),
+                cwd: None,
+                timeout_ms: None,
+            }))
+            .await;
+        let text = text_of(&result);
+        assert!(
+            text.contains("does not support remote command"),
+            "text: {text}"
+        );
+        assert!(server.command_session.lock().await.is_none());
     }
 
     #[test]
